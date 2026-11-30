@@ -1,0 +1,24 @@
+-- The portal stops keeping its own copy of the CalDAV password.
+--
+-- caldav-rs now stores the password as the password rather than as an argon2
+-- hash (see its migrations/0002), so it can answer for it. That removes the
+-- reason this column existed: `/me` had to display the credential again, and
+-- a hash does not come back, so the portal kept a plaintext copy and the
+-- server kept a hash derived from it.
+--
+-- Two copies of one secret could only ever drift, and they drifted in exactly
+-- one direction: `caldav-rs adduser` run by hand changed the hash there and
+-- told nobody, leaving this column displaying a password that no longer
+-- worked, with nothing in either service detecting it. The schema comment on
+-- the dropped column said so. One copy cannot disagree with itself.
+--
+-- Dropping is deliberate rather than leaving the column unused. An unused
+-- column holding live secrets is the notion-caldav-saas mistake in a
+-- different costume: it has a `caldav_password_encrypted` that nothing reads
+-- or writes sitting beside a plaintext one, and nobody can now say which was
+-- meant to be authoritative.
+--
+-- Nothing is migrated across. The passwords are already in caldav-rs, which
+-- is where they are read from now; this column was the derived copy, despite
+-- having been the source.
+ALTER TABLE account DROP COLUMN IF EXISTS caldav_password;

@@ -88,4 +88,40 @@ impl CaldavAdmin {
             s => Err(Error::Other(format!("set_password: HTTP {s}"))),
         }
     }
+
+    /// Read the password back.
+    ///
+    /// caldav-rs is the only place it is stored; the portal keeps none of its
+    /// own, so `/me` and the MKCALENDAR path both come through here. That is
+    /// the trade the single copy bought: no drift, at the cost of a network
+    /// call on a page that used to read a local column.
+    ///
+    /// The value is never logged, and the error paths deliberately carry only
+    /// the status -- a failure here is the one place a stray `{:?}` would put
+    /// every user's password into the log.
+    pub async fn password(&self, username: &str) -> Result<String, Error> {
+        #[derive(serde::Deserialize)]
+        struct Body {
+            password: String,
+        }
+        let res = self
+            .http
+            .get(format!(
+                "{}/admin/principals/{username}/password",
+                self.base
+            ))
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .map_err(|e| Error::Other(e.to_string()))?;
+        match res.status().as_u16() {
+            200 => res
+                .json::<Body>()
+                .await
+                .map(|b| b.password)
+                .map_err(|e| Error::Other(format!("password: bad body: {e}"))),
+            404 => Err(Error::NotFound),
+            s => Err(Error::Other(format!("password: HTTP {s}"))),
+        }
+    }
 }

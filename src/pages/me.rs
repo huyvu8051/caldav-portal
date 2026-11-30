@@ -40,11 +40,12 @@ pub struct Credentials {
 /// Everything the server knows about the signed-in person, provisioning the
 /// CalDAV credential if this is the first visit.
 ///
-/// Provisioning here rather than in the callback is deliberate. The callback
-/// has a browser waiting on a redirect, and argon2 takes ~17ms on the other
-/// side of a network call; more importantly, a failure there would strand
-/// someone mid-login with no page to explain it. Here it is just this page
-/// failing to load, with a retry one tap away.
+/// Provisioning here rather than in the callback is deliberate: a failure
+/// there would strand someone mid-login with no page to explain it, whereas
+/// here it is just this page failing to load, with a retry one tap away.
+/// (It also used to cost an argon2 hash on the far side of a network call.
+/// That is gone -- caldav-rs compares the password directly now -- but the
+/// reason that mattered less than the stranding one anyway.)
 #[server]
 pub async fn my_credentials() -> Result<Option<Credentials>, ServerFnError> {
     let Some((server, account_id)) = session().await? else {
@@ -58,31 +59,41 @@ pub async fn my_credentials() -> Result<Option<Credentials>, ServerFnError> {
         .map_err(|e| ServerFnError::new(format!("account lookup failed: {e}")))?
         .ok_or_else(|| ServerFnError::new("session points at no account"))?;
 
-    if let (Some(u), Some(p)) = (&account.caldav_username, &account.caldav_password) {
+    // Provisioned already: ask caldav-rs for the password instead of reading
+    // a local copy, because there is no local copy any more. The portal owns
+    // the username, caldav-rs owns the secret, and this page reads it back
+    // like any other consumer.
+    if let Some(u) = &account.caldav_username {
+        let password = server
+            .caldav
+            .password(u)
+            .await
+            .map_err(|e| ServerFnError::new(format!("could not read the credential: {e}")))?;
         return Ok(Some(Credentials {
             email: account.email,
             server: server.caldav_public_url.clone(),
             username: u.clone(),
-            password: p.clone(),
+            password,
             notion_broken: notion_broken(&server, account_id).await?,
             links: links(&server, account_id).await?,
         }));
     }
 
     // Short, because it gets typed into a phone by hand. The account id is
-    // not a secret -- the password is what protects the account, and it is
-    // ~99 bits behind argon2.
+    // not a secret; the password is what protects the account. It is no
+    // longer behind argon2 -- caldav-rs compares it directly now -- so its
+    // ~99 bits of entropy are doing the whole job on their own.
     let username = format!("u{account_id}");
     let password = crate::oidc::readable_password();
 
-    // The database claims first. `claim_credential` only writes where the
-    // column is still NULL, so if two tabs race, exactly one proceeds to call
-    // caldav-rs; the loser re-reads and shows what the winner stored. Calling
-    // caldav-rs first and recording afterwards would leave the loser's
-    // password in the portal and the winner's hash in caldav-rs.
+    // The database claims the *username* first. `claim_credential` only
+    // writes where the column is still NULL, so if two tabs race, exactly one
+    // proceeds to call caldav-rs; the loser re-reads and asks caldav-rs for
+    // whatever the winner set. The claim no longer carries the password --
+    // there is only one copy of that, and it lives on the other side.
     let claimed = server
         .db
-        .claim_credential(account_id, &username, &password)
+        .claim_credential(account_id, &username)
         .await
         .map_err(|e| ServerFnError::new(format!("could not claim a credential: {e}")))?;
 
@@ -93,11 +104,19 @@ pub async fn my_credentials() -> Result<Option<Credentials>, ServerFnError> {
             .await
             .map_err(|e| ServerFnError::new(e.to_string()))?
             .ok_or_else(|| ServerFnError::new("account vanished"))?;
+        let u = again.caldav_username.unwrap_or_default();
+        // The winner has already pushed its password to caldav-rs; read the
+        // one that actually works rather than the one this task generated.
+        let password = server
+            .caldav
+            .password(&u)
+            .await
+            .map_err(|e| ServerFnError::new(format!("could not read the credential: {e}")))?;
         return Ok(Some(Credentials {
             email: again.email,
             server: server.caldav_public_url.clone(),
-            username: again.caldav_username.unwrap_or_default(),
-            password: again.caldav_password.unwrap_or_default(),
+            username: u,
+            password,
             notion_broken: notion_broken(&server, account_id).await?,
             links: links(&server, account_id).await?,
         }));
@@ -175,12 +194,14 @@ async fn notion_broken(
         .any(|c| c.token_invalid_since.is_some()))
 }
 
-/// Issue a new password, in caldav-rs first.
+/// Issue a new password.
 ///
-/// Order matters and is the opposite of provisioning. Writing here first and
-/// failing there would leave the portal displaying a password that cannot log
-/// in -- the exact failure the whole two-copy arrangement has to avoid. This
-/// way a failure leaves both sides on the old password, which still works.
+/// There is one write now, not two. The ordering this used to be careful
+/// about -- caldav-rs first, portal second, so a failure could not leave the
+/// portal showing a password that cannot log in -- stopped being a concern
+/// when the portal stopped keeping a copy. A failed rotation leaves the old
+/// password in place, which still works, and nothing anywhere disagrees
+/// about what it is.
 #[server]
 pub async fn rotate_password() -> Result<Credentials, ServerFnError> {
     let Some((server, account_id)) = session().await? else {
@@ -202,11 +223,6 @@ pub async fn rotate_password() -> Result<Credentials, ServerFnError> {
         .set_password(&username, &password)
         .await
         .map_err(|e| ServerFnError::new(format!("rotation refused: {e}")))?;
-    server
-        .db
-        .set_password(account_id, &password)
-        .await
-        .map_err(|e| ServerFnError::new(e.to_string()))?;
 
     Ok(Credentials {
         email: account.email,
@@ -334,6 +350,15 @@ fn SignedOut() -> impl IntoView {
             class="w-full h-12 inline-flex items-center justify-center rounded-full
                    bg-action text-canvas text-body font-semibold no-underline"
         />
+        <p class="mt-4 text-caption text-ink-48">
+            "New here? "
+            <ServerLink
+                href="/signup"
+                label="Create an account"
+                testid="signup"
+                class="text-action no-underline"
+            />
+        </p>
     }
 }
 

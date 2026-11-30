@@ -6,9 +6,21 @@
 
 use caldav_portal::db::Db;
 
+/// `PORTAL_TEST_DATABASE_URL`, deliberately not `DATABASE_URL`.
+///
+/// This harness read `DATABASE_URL` and defaulted to `caldav_portal` -- the
+/// same database `dev.sh` runs the dev server against. Every `cargo test` run
+/// therefore wrote its fixtures into the development data, and by the time it
+/// was noticed that database held 519 accounts and 60 calendar links, 59 of
+/// them fixtures hanging off the one real account. The symptom a human would
+/// have hit first is a `/me` page listing sixty calendars all named "Work".
+///
+/// A test harness must never silently adopt the application's own
+/// `DATABASE_URL`. That variable points at whatever database the developer
+/// last configured, which is precisely the one the tests must not write to.
 async fn db() -> Db {
-    let url = std::env::var("DATABASE_URL")
-        .unwrap_or_else(|_| "postgres://postgres:bench@127.0.0.1:55432/caldav_portal".into());
+    let url = std::env::var("PORTAL_TEST_DATABASE_URL")
+        .unwrap_or_else(|_| "postgres://postgres:bench@127.0.0.1:55432/caldav_portal_test".into());
     let db = Db::connect(&url).await.expect("Postgres must be running");
     db.migrate().await.expect("migrate");
     db
@@ -41,29 +53,24 @@ async fn only_one_caller_can_claim_a_credential() {
     let id = db.upsert_account(&sub(), "a@example.com").await.unwrap();
 
     let (first_name, second_name) = (username(), username());
-    let first = db
-        .claim_credential(id, &first_name, "pw-first")
-        .await
-        .unwrap();
-    let second = db
-        .claim_credential(id, &second_name, "pw-second")
-        .await
-        .unwrap();
+    let first = db.claim_credential(id, &first_name).await.unwrap();
+    let second = db.claim_credential(id, &second_name).await.unwrap();
 
     assert!(first, "the first caller must win the claim");
     assert!(
         !second,
-        "a second claim must lose -- otherwise two tabs both call caldav-rs \
-         and the loser's password is stored here while the winner's hash is \
-         stored there"
+        "a second claim must lose -- otherwise two tabs both provision in \
+         caldav-rs, and the second overwrites the password the first has \
+         already shown to someone"
     );
 
+    // The username is all this claims now. The password is not stored here
+    // at all: caldav-rs holds the only copy and the portal reads it back.
     let account = db.account(id).await.unwrap().unwrap();
     assert_eq!(
         account.caldav_username.as_deref(),
         Some(first_name.as_str())
     );
-    assert_eq!(account.caldav_password.as_deref(), Some("pw-first"));
 }
 
 #[tokio::test]

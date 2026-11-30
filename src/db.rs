@@ -43,7 +43,6 @@ pub struct Account {
     pub id: i64,
     pub email: String,
     pub caldav_username: Option<String>,
-    pub caldav_password: Option<String>,
 }
 
 impl Db {
@@ -80,6 +79,8 @@ impl Db {
             include_str!("../migrations/0006_cleanup.sql"),
             "\n",
             include_str!("../migrations/0007_intent.sql"),
+            "\n",
+            include_str!("../migrations/0008_password_lives_in_caldav.sql"),
         ))
         .execute(&mut *tx)
         .await?;
@@ -100,17 +101,14 @@ impl Db {
     }
 
     pub async fn account(&self, id: i64) -> Result<Option<Account>> {
-        let row = sqlx::query(
-            "SELECT id, email, caldav_username, caldav_password FROM account WHERE id = $1",
-        )
-        .bind(id)
-        .fetch_optional(&self.pool)
-        .await?;
+        let row = sqlx::query("SELECT id, email, caldav_username FROM account WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
         Ok(row.map(|r| Account {
             id: r.get("id"),
             email: r.get("email"),
             caldav_username: r.get("caldav_username"),
-            caldav_password: r.get("caldav_password"),
         }))
     }
 
@@ -120,32 +118,16 @@ impl Db {
     /// `/me` at once would otherwise both call the admin endpoint, and the
     /// second would overwrite the first's password here while caldav-rs kept
     /// the first one's hash. Exactly one caller gets `true`.
-    pub async fn claim_credential(
-        &self,
-        account_id: i64,
-        username: &str,
-        password: &str,
-    ) -> Result<bool> {
+    pub async fn claim_credential(&self, account_id: i64, username: &str) -> Result<bool> {
         let done = sqlx::query(
-            "UPDATE account SET caldav_username = $2, caldav_password = $3
+            "UPDATE account SET caldav_username = $2
              WHERE id = $1 AND caldav_username IS NULL",
         )
         .bind(account_id)
         .bind(username)
-        .bind(password)
         .execute(&self.pool)
         .await?;
         Ok(done.rows_affected() > 0)
-    }
-
-    /// Record a rotation that caldav-rs has already accepted.
-    pub async fn set_password(&self, account_id: i64, password: &str) -> Result<()> {
-        sqlx::query("UPDATE account SET caldav_password = $2 WHERE id = $1")
-            .bind(account_id)
-            .bind(password)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
     }
 
     pub async fn create_session(&self, id: &str, account_id: i64, id_token: &str) -> Result<()> {

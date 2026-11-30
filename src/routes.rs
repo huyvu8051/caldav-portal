@@ -43,6 +43,25 @@ pub async fn signin(Extension(state): Extension<ServerState>) -> Response {
     Redirect::to(&url).into_response()
 }
 
+/// Sign-up, which is sign-in to a different Keycloak screen.
+///
+/// Identical to `signin` apart from where it sends the browser, including
+/// recording the flow -- the callback consumes that row and has no way to
+/// tell the two apart, which is the point. Someone who registers is signed in
+/// when they come back, with no second round trip.
+pub async fn signup(Extension(state): Extension<ServerState>) -> Response {
+    let (url, csrf, verifier, nonce) = crate::oidc::start_registration(&state.oidc);
+    if let Err(e) = state.db.start_login(&csrf, &verifier, &nonce).await {
+        tracing::error!(error = %e, "could not record the registration flow");
+        return (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "sign-up unavailable",
+        )
+            .into_response();
+    }
+    Redirect::to(&url).into_response()
+}
+
 #[derive(Deserialize)]
 pub struct Callback {
     code: Option<String>,
@@ -325,12 +344,18 @@ async fn link_duplicated(
         .await
         .map_err(|e| e.to_string())?
         .ok_or("account vanished")?;
-    let (Some(username), Some(password)) = (account.caldav_username, account.caldav_password)
-    else {
+    let Some(username) = account.caldav_username else {
         // Only reachable by connecting Notion before ever opening /me, which
         // provisions. Worth a message rather than a panic.
         return Err("no CalDAV credential yet".into());
     };
+    // MKCALENDAR authenticates as the user, so the portal needs the password
+    // it no longer stores. caldav-rs is the only copy.
+    let password = server
+        .caldav
+        .password(&username)
+        .await
+        .map_err(|e| format!("could not read the credential: {e}"))?;
 
     let db = match crate::notion_api::duplicated_database(&grant.access_token, database_id).await {
         Ok(db) => db,
