@@ -4,6 +4,7 @@ use crate::caldav_admin::CaldavAdmin;
 use crate::db::Db;
 use crate::notion_oauth::NotionOauth;
 use crate::oidc::Oidc;
+use crate::paddle::Paddle;
 
 #[derive(Clone)]
 pub struct ServerState {
@@ -23,4 +24,7 @@ pub struct ServerState {
     /// client's registered post-logout redirect URIs exactly.
     pub base_url: String,
     pub secure_cookies: bool,
+    /// `None` when PADDLE_* is unset: the portal runs without billing rather
+    /// than half-configured.
+    pub paddle: Option<Paddle>,
 }

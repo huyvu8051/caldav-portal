@@ -89,6 +89,37 @@ impl CaldavAdmin {
         }
     }
 
+    /// How many calendars and events this principal has.
+    ///
+    /// `Ok(None)` for a principal caldav-rs has never heard of, which is not
+    /// an error: an account that signed in but has not opened `/me` yet has
+    /// no CalDAV identity, and asking what it is using is answered by
+    /// "nothing" rather than by a failure. Returning `NotFound` here would
+    /// make every caller handle a case that is simply zero.
+    pub async fn usage(&self, username: &str) -> Result<Option<(i64, i64)>, Error> {
+        #[derive(serde::Deserialize)]
+        struct Body {
+            calendars: i64,
+            objects: i64,
+        }
+        let res = self
+            .http
+            .get(format!("{}/admin/principals/{username}/usage", self.base))
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .map_err(|e| Error::Other(e.to_string()))?;
+        match res.status().as_u16() {
+            200 => res
+                .json::<Body>()
+                .await
+                .map(|b| Some((b.calendars, b.objects)))
+                .map_err(|e| Error::Other(format!("usage: bad body: {e}"))),
+            404 => Ok(None),
+            s => Err(Error::Other(format!("usage: HTTP {s}"))),
+        }
+    }
+
     /// Read the password back.
     ///
     /// caldav-rs is the only place it is stored; the portal keeps none of its

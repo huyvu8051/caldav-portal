@@ -8,11 +8,13 @@
 //!   once. Here the plaintext is stored on purpose -- in the calendar
 //!   server, which is the single copy -- so that it can be shown again. That
 //!   is a disclosure, so it is disclosed.
-//! - it describes Paddle, card handling and a merchant of record. Nothing
-//!   here takes payments.
-//! - it has a refund policy. There is nothing to refund.
+//! - it describes Paddle, card handling and a merchant of record. True here
+//!   again as of the billing work: Paddle is the merchant of record, so card
+//!   details never reach this service.
 //!
 //! What carries across is the structure and the parts that are still true.
+//! Both pages state how payment and credentials are handled, so a change to
+//! either must change this file in the same commit.
 
 use crate::ui::{Column, ServerLink};
 use leptos::prelude::*;
@@ -55,10 +57,10 @@ fn Muted(children: Children) -> impl IntoView {
 /// Structured data, so a search result shows what this is rather than the
 /// first forty words of the page.
 ///
-/// The `description` is notion-caldav-saas's own, minus "free for the first
-/// 6 months" -- that one describes a trial before a charge, and there is no
-/// charge here. Its `offers` block is dropped for the same reason: claiming
-/// a price for something free is a lie a crawler repeats.
+/// `offers` is still omitted: a crawler repeats whatever price is declared
+/// here, so it stays out until there is a fixed public price to declare. The
+/// six-month trial is stated in the description instead, where it can be
+/// corrected without a structured-data claim going stale in search results.
 const JSON_LD: &str = r##"{
   "@context": "https://schema.org",
   "@type": "SoftwareApplication",
@@ -66,7 +68,7 @@ const JSON_LD: &str = r##"{
   "url": "https://notion-caldav-portal.opendiy.vn/",
   "applicationCategory": "BusinessApplication",
   "operatingSystem": "Web, iOS, Android",
-  "description": "Sync your Notion database with Apple Calendar, Google Calendar, or any CalDAV app. Two-way editing."
+  "description": "Sync your Notion database with Apple Calendar, Google Calendar, or any CalDAV app. Two-way editing. Free for the first 6 months."
 }"##;
 
 #[component]
@@ -279,7 +281,12 @@ pub fn Privacy() -> impl IntoView {
             </p>
 
             <Heading text="What we don't collect"/>
-            <p class="text-ink-48">"No card numbers, bank details, or billing addresses — the Service is free and takes no payments."</p>
+            <p class="text-ink-48">
+                "No card numbers, bank details, or billing addresses. Payments are handled
+                 by Paddle as merchant of record — card details go to them and never reach
+                 this service. We store only the customer and subscription identifiers
+                 Paddle issues, so that your plan can be recognised."
+            </p>
             <p class="text-ink-48">"No analytics or advertising trackers."</p>
             <p class="text-ink-48">"No data is sold or shared with third parties for marketing."</p>
 

@@ -8,6 +8,8 @@
 //! boundary `notion-bridge` keeps, for the same reason.
 
 #[cfg(feature = "ssr")]
+pub mod billing;
+#[cfg(feature = "ssr")]
 pub mod caldav_admin;
 #[cfg(feature = "ssr")]
 pub mod caldav_client;
@@ -19,6 +21,8 @@ pub mod notion_api;
 pub mod notion_oauth;
 #[cfg(feature = "ssr")]
 pub mod oidc;
+#[cfg(feature = "ssr")]
+pub mod paddle;
 pub mod pages;
 #[cfg(feature = "ssr")]
 pub mod routes;

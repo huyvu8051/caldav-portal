@@ -35,6 +35,10 @@ pub struct Credentials {
     /// here is how it would win.
     pub notion_broken: bool,
     pub links: Vec<CalendarLink>,
+    /// One line about the plan. Empty while unlimited and not worth saying.
+    pub plan: String,
+    /// Over the cap: connecting another database is refused.
+    pub plan_over: bool,
 }
 
 /// Everything the server knows about the signed-in person, provisioning the
@@ -63,6 +67,10 @@ pub async fn my_credentials() -> Result<Option<Credentials>, ServerFnError> {
     // a local copy, because there is no local copy any more. The portal owns
     // the username, caldav-rs owns the secret, and this page reads it back
     // like any other consumer.
+    let level = crate::billing::access_for(&server, &account)
+        .await
+        .map_err(ServerFnError::new)?;
+
     if let Some(u) = &account.caldav_username {
         let password = server
             .caldav
@@ -76,6 +84,8 @@ pub async fn my_credentials() -> Result<Option<Credentials>, ServerFnError> {
             password,
             notion_broken: notion_broken(&server, account_id).await?,
             links: links(&server, account_id).await?,
+            plan: plan_line(&level),
+            plan_over: !level.has_room(),
         }));
     }
 
@@ -119,6 +129,8 @@ pub async fn my_credentials() -> Result<Option<Credentials>, ServerFnError> {
             password,
             notion_broken: notion_broken(&server, account_id).await?,
             links: links(&server, account_id).await?,
+            plan: plan_line(&level),
+            plan_over: !level.has_room(),
         }));
     }
 
@@ -149,7 +161,26 @@ pub async fn my_credentials() -> Result<Option<Credentials>, ServerFnError> {
         password,
         notion_broken: notion_broken(&server, account_id).await?,
         links: links(&server, account_id).await?,
+        plan: plan_line(&level),
+        plan_over: !level.has_room(),
     }))
+}
+
+/// One line for the page. Empty while unlimited: a plan that is not in the
+/// way is not worth a row on a 430px screen.
+#[cfg(feature = "ssr")]
+fn plan_line(level: &crate::billing::AccessLevel) -> String {
+    match level {
+        crate::billing::AccessLevel::Unlimited => String::new(),
+        // Over reads as "N events, limit M" rather than "N of M": the count
+        // is deliberately not clamped, and "2 of 1" is the result.
+        crate::billing::AccessLevel::Quota { used, limit } if used >= limit => {
+            format!("Free plan: {used} events, over the limit of {limit}. Connecting another database is paused.")
+        }
+        crate::billing::AccessLevel::Quota { used, limit } => {
+            format!("Free plan: {used} of {limit} events.")
+        }
+    }
 }
 
 /// The calendars this account has linked.
@@ -215,6 +246,7 @@ pub async fn rotate_password() -> Result<Credentials, ServerFnError> {
         .ok_or_else(|| ServerFnError::new("session points at no account"))?;
     let username = account
         .caldav_username
+        .clone()
         .ok_or_else(|| ServerFnError::new("no credential to rotate yet"))?;
 
     let password = crate::oidc::readable_password();
@@ -224,6 +256,10 @@ pub async fn rotate_password() -> Result<Credentials, ServerFnError> {
         .await
         .map_err(|e| ServerFnError::new(format!("rotation refused: {e}")))?;
 
+    let level = crate::billing::access_for(&server, &account)
+        .await
+        .map_err(ServerFnError::new)?;
+
     Ok(Credentials {
         email: account.email,
         server: server.caldav_public_url.clone(),
@@ -231,6 +267,8 @@ pub async fn rotate_password() -> Result<Credentials, ServerFnError> {
         password,
         notion_broken: notion_broken(&server, account_id).await?,
         links: links(&server, account_id).await?,
+        plan: plan_line(&level),
+        plan_over: !level.has_room(),
     })
 }
 
@@ -413,6 +451,37 @@ fn CredentialCard(
                 "Changing it signs out any device using the old one."
             </p>
         </div>
+
+        // Empty while unlimited, so nothing shows during the trial.
+        <Show when=move || !credentials.get().plan.is_empty()>
+            <div
+                data-testid="plan"
+                class=move || {
+                    let base = "rounded-lg border border-hairline p-4 mt-10 text-caption ";
+                    if credentials.get().plan_over {
+                        format!("{base}bg-canvas text-ink")
+                    } else {
+                        format!("{base}bg-parchment text-ink-48")
+                    }
+                }
+            >
+                <p>{move || credentials.get().plan}</p>
+                // Only once the cap is in the way. Offering it during the
+                // trial is asking for money before the thing has cost
+                // anything.
+                <Show when=move || credentials.get().plan_over>
+                    <ServerLink
+                        href="/billing/checkout"
+                        label="Subscribe"
+                        testid="subscribe"
+                        button=true
+                        class="w-full h-11 mt-3 inline-flex items-center justify-center
+                               rounded-full bg-action text-canvas text-body font-semibold
+                               no-underline"
+                    />
+                </Show>
+            </div>
+        </Show>
 
         <Show when=move || credentials.get().notion_broken>
             <div data-testid="needs-reconnect"

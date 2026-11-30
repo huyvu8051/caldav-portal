@@ -43,6 +43,8 @@ pub struct Account {
     pub id: i64,
     pub email: String,
     pub caldav_username: Option<String>,
+    pub trial_started_at: chrono::DateTime<chrono::Utc>,
+    pub subscription_status: String,
 }
 
 impl Db {
@@ -81,6 +83,8 @@ impl Db {
             include_str!("../migrations/0007_intent.sql"),
             "\n",
             include_str!("../migrations/0008_password_lives_in_caldav.sql"),
+            "\n",
+            include_str!("../migrations/0009_billing.sql"),
         ))
         .execute(&mut *tx)
         .await?;
@@ -101,7 +105,7 @@ impl Db {
     }
 
     pub async fn account(&self, id: i64) -> Result<Option<Account>> {
-        let row = sqlx::query("SELECT id, email, caldav_username FROM account WHERE id = $1")
+        let row = sqlx::query("SELECT id, email, caldav_username, trial_started_at, subscription_status\n             FROM account WHERE id = $1")
             .bind(id)
             .fetch_optional(&self.pool)
             .await?;
@@ -109,7 +113,47 @@ impl Db {
             id: r.get("id"),
             email: r.get("email"),
             caldav_username: r.get("caldav_username"),
+            trial_started_at: r.get("trial_started_at"),
+            subscription_status: r.get("subscription_status"),
         }))
+    }
+
+    /// Record the Paddle ids on the account that started the checkout.
+    ///
+    /// By account id, from our own `custom_data`, never by matching an email
+    /// against Paddle's customer record -- those differ the moment somebody
+    /// pays with a second address.
+    pub async fn link_billing(
+        &self,
+        account_id: i64,
+        customer_id: &str,
+        subscription_id: Option<&str>,
+    ) -> Result<()> {
+        sqlx::query(
+            "UPDATE account SET billing_customer_id = $2,
+                 billing_subscription_id = COALESCE($3, billing_subscription_id)
+             WHERE id = $1",
+        )
+        .bind(account_id)
+        .bind(customer_id)
+        .bind(subscription_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Apply a status from a webhook. Returns rows changed: 0 means the
+    /// customer is not ours, which with a shared Paddle account is normal and
+    /// not an error.
+    pub async fn set_subscription(&self, customer_id: &str, status: &str) -> Result<u64> {
+        let done = sqlx::query(
+            "UPDATE account SET subscription_status = $2 WHERE billing_customer_id = $1",
+        )
+        .bind(customer_id)
+        .bind(status)
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected())
     }
 
     /// Claim the right to provision this account's CalDAV credential.

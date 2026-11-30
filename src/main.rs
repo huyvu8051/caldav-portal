@@ -71,6 +71,10 @@ async fn main() -> anyhow::Result<()> {
         &env::var("CALDAV_ADMIN_TOKEN")
             .map_err(|_| anyhow::anyhow!("CALDAV_ADMIN_TOKEN is not set"))?,
     );
+    let paddle = caldav_portal::paddle::Paddle::from_env();
+    if paddle.is_none() {
+        tracing::info!("PADDLE_* unset: billing routes are not mounted");
+    }
     let server_state = caldav_portal::state::ServerState {
         db,
         oidc,
@@ -82,6 +86,7 @@ async fn main() -> anyhow::Result<()> {
         // over plain http has the browser drop it, and the login then fails
         // by silently never sticking.
         base_url: base_url.clone(),
+        paddle,
         secure_cookies: base_url.starts_with("https://"),
     };
 
@@ -95,6 +100,14 @@ async fn main() -> anyhow::Result<()> {
         .route("/readyz", axum::routing::get(|| async { "ok" }))
         .route("/signin", axum::routing::get(caldav_portal::routes::signin))
         .route("/signup", axum::routing::get(caldav_portal::routes::signup))
+        .route(
+            "/paddle/webhook",
+            axum::routing::post(caldav_portal::routes::paddle_webhook),
+        )
+        .route(
+            "/billing/checkout",
+            axum::routing::get(caldav_portal::routes::checkout),
+        )
         .route(
             "/callback",
             axum::routing::get(caldav_portal::routes::callback),

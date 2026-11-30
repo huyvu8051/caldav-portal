@@ -344,9 +344,19 @@ async fn link_duplicated(
         .await
         .map_err(|e| e.to_string())?
         .ok_or("account vanished")?;
+    // Over the cap: refuse a new source rather than let it fill further. The
+    // only limit the portal can apply -- events are written by notion-bridge,
+    // so capping those belongs there.
+    if !crate::billing::access_for(server, &account)
+        .await?
+        .has_room()
+    {
+        return Err("over the free plan's event limit".into());
+    }
+
     let Some(username) = account.caldav_username else {
         // Only reachable by connecting Notion before ever opening /me, which
-        // provisions. Worth a message rather than a panic.
+        // provisions.
         return Err("no CalDAV credential yet".into());
     };
     // MKCALENDAR authenticates as the user, so the portal needs the password
@@ -460,6 +470,135 @@ mod tests {
     fn every_other_failure_releases_the_claim() {
         for e in [Error::Unauthorized, Error::Other("refused".into())] {
             assert!(matches!(decide(Err(e)), Decision::Release(_)));
+        }
+    }
+}
+
+/// Paddle webhook.
+///
+/// Three gates before anything is written, in this order:
+///   1. signature over the **raw** body (re-serialising breaks it);
+///   2. our price id — a shared Paddle account means the other app's events
+///      arrive here too, carrying a customer id that may also be ours;
+///   3. a customer id we have on file.
+///
+/// Always 200 on a verified event, including ones with no handler. Paddle
+/// retries non-2xx, so a status used to mean "I did not act" turns an ignored
+/// event into a retry loop.
+pub async fn paddle_webhook(
+    Extension(state): Extension<ServerState>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let Some(paddle) = state.paddle.as_ref() else {
+        return axum::http::StatusCode::NOT_FOUND.into_response();
+    };
+    let sig = headers
+        .get("paddle-signature")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    if !crate::paddle::verify_signature(&paddle.webhook_secret, sig, &body) {
+        tracing::warn!("paddle webhook: bad signature");
+        return axum::http::StatusCode::UNAUTHORIZED.into_response();
+    }
+
+    let Ok(json) = serde_json::from_slice::<serde_json::Value>(&body) else {
+        return axum::http::StatusCode::BAD_REQUEST.into_response();
+    };
+    let event = json
+        .get("event_type")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let data = json.get("data").cloned().unwrap_or_default();
+
+    if !crate::paddle::is_ours(&data, &paddle.price_id) {
+        tracing::debug!(event, "paddle webhook: another product, ignored");
+        return axum::http::StatusCode::OK.into_response();
+    }
+
+    let customer = data
+        .get("customer_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let status = data
+        .get("status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("active")
+        .to_string();
+
+    match event.as_str() {
+        "subscription.created" | "subscription.updated" | "subscription.activated" => {
+            apply(&state, &customer, &status, &event).await
+        }
+        // Paddle's own status on these is already terminal; taking it rather
+        // than hardcoding keeps `past_due` and `canceled` distinct.
+        "subscription.canceled" | "subscription.paused" | "subscription.past_due" => {
+            apply(&state, &customer, &status, &event).await
+        }
+        other => tracing::info!(event = other, "paddle webhook: no handler"),
+    }
+    axum::http::StatusCode::OK.into_response()
+}
+
+async fn apply(state: &ServerState, customer: &str, status: &str, event: &str) {
+    if customer.is_empty() {
+        tracing::warn!(event, "paddle webhook: event carries no customer_id");
+        return;
+    }
+    match state.db.set_subscription(customer, status).await {
+        // Zero rows is the normal case for a customer belonging to the other
+        // app on a shared Paddle account.
+        Ok(0) => tracing::debug!(event, "paddle webhook: customer not ours"),
+        Ok(n) => tracing::info!(event, status, rows = n, "paddle webhook applied"),
+        Err(e) => tracing::error!(error = %e, event, "paddle webhook: write failed"),
+    }
+}
+
+/// Start a checkout for the signed-in account.
+///
+/// `custom_data.account_id` is how the webhook finds us again. Matching on
+/// email instead breaks the moment somebody pays from a second address.
+pub async fn checkout(Extension(state): Extension<ServerState>, jar: CookieJar) -> Response {
+    let Some(paddle) = state.paddle.as_ref() else {
+        return axum::http::StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(account_id) = account_of(&state, &jar).await else {
+        return Redirect::to("/signin").into_response();
+    };
+    let res = reqwest::Client::new()
+        .post(format!("{}/transactions", paddle.api_base))
+        .bearer_auth(&paddle.api_key)
+        .json(&serde_json::json!({
+            "items": [{ "price_id": paddle.price_id, "quantity": 1 }],
+            "custom_data": { "account_id": account_id.to_string() },
+            "checkout": { "url": format!("{}/me", state.base_url) },
+        }))
+        .send()
+        .await;
+    match res {
+        Ok(r) if r.status().is_success() => match r.json::<serde_json::Value>().await {
+            Ok(v) => {
+                let url = v
+                    .pointer("/data/checkout/url")
+                    .and_then(|u| u.as_str())
+                    .unwrap_or("/me")
+                    .to_string();
+                Redirect::to(&url).into_response()
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "paddle checkout: bad response");
+                Redirect::to("/me?billing=failed").into_response()
+            }
+        },
+        Ok(r) => {
+            tracing::error!(status = r.status().as_u16(), "paddle checkout refused");
+            Redirect::to("/me?billing=failed").into_response()
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "paddle checkout unreachable");
+            Redirect::to("/me?billing=failed").into_response()
         }
     }
 }

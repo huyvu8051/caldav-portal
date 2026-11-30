@@ -18,26 +18,18 @@
 use leptos::prelude::*;
 use leptos_router::components::A;
 
-/// The same footer on every page, carrying the links that have to be
-/// reachable from everywhere.
+/// Footer, on every page.
 ///
-/// Two things were wrong before this existed. The privacy and terms pages
-/// were written, routed, and linked only from the landing page -- so anyone
-/// signed in could not reach them at all, and those are exactly the pages
-/// somebody looks for *after* handing over their data rather than before.
-/// And `/me` had no route back to the landing page, so once signed in the
-/// description of what the product does was unreachable without editing the
-/// URL by hand.
+/// Privacy and terms used to be linked only from the landing page, so anyone
+/// signed in could not reach them; `/me` had no route back to the landing
+/// page either.
 ///
-/// `A` rather than `ServerLink`: every target here is a client-side route.
-/// The router owns `/`, `/privacy` and `/terms`; `rel="external"` exists for
-/// the axum routes it does not own, like `/signin`, and using it here would
-/// turn each of these into a full page load for nothing.
+/// `A`, not `ServerLink`: these are client-side routes. `rel="external"` is
+/// for the axum routes the router does not own (`/signin`), and here would
+/// force a full page load.
 ///
-/// Modelled on the old app's `page_shell.rs`. Refund Policy is dropped: it is
-/// a real route there and would be a 404 here, and this service takes no
-/// payments so there would be nothing to put on the page anyway. A footer that
-/// advertises a missing page is worse than a shorter footer.
+/// From the old app's `page_shell.rs`, minus Refund Policy -- no payments,
+/// so it would be a 404 advertising nothing.
 #[component]
 pub fn Footer() -> impl IntoView {
     view! {
