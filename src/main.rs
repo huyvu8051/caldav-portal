@@ -94,6 +94,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/healthz", axum::routing::get(|| async { "ok" }))
         .route("/readyz", axum::routing::get(|| async { "ok" }))
         .route("/signin", axum::routing::get(caldav_portal::routes::signin))
+        .route("/signup", axum::routing::get(caldav_portal::routes::signup))
         .route(
             "/callback",
             axum::routing::get(caldav_portal::routes::callback),

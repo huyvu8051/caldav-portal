@@ -134,6 +134,33 @@ pub fn start(oidc: &Oidc) -> (String, String, String, String) {
     )
 }
 
+/// The same authorization request, pointed at Keycloak's registration form.
+///
+/// Keycloak serves sign-up at `/protocol/openid-connect/registrations`, which
+/// takes exactly the parameters `/auth` takes and finishes in the same place:
+/// the person fills in the form, the realm creates the account, and the
+/// browser returns to the same `redirect_uri` carrying the same `state`. The
+/// callback therefore needs no idea which of the two started it, and PKCE,
+/// CSRF and nonce keep working untouched.
+///
+/// Built by swapping the path on the URL `start` produces, rather than by
+/// assembling a second one. Every parameter has to match the login request --
+/// scopes, challenge method, client id -- and two builders drift: the one
+/// nobody looks at is where the bug settles.
+///
+/// There was never a page to write for this. The form is Keycloak's and
+/// self-registration is already enabled on the realm; its login screen offers
+/// "New user? Register" today. What was missing was only a way to arrive
+/// there directly instead of signing in first and finding it there.
+pub fn start_registration(oidc: &Oidc) -> (String, String, String, String) {
+    let (url, csrf, verifier, nonce) = start(oidc);
+    let url = url.replace(
+        "/protocol/openid-connect/auth",
+        "/protocol/openid-connect/registrations",
+    );
+    (url, csrf, verifier, nonce)
+}
+
 /// Exchange the code and verify the ID token. Anything that fails here is an
 /// authentication failure, never a partial login.
 pub async fn finish(

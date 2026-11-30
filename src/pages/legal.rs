@@ -5,8 +5,9 @@
 //! service does is worse than none:
 //!
 //! - it says CalDAV passwords are stored only as an argon2 hash and shown
-//!   once. This portal stores the plaintext on purpose, so it can show it
-//!   again. That is a disclosure, so it is disclosed.
+//!   once. Here the plaintext is stored on purpose -- in the calendar
+//!   server, which is the single copy -- so that it can be shown again. That
+//!   is a disclosure, so it is disclosed.
 //! - it describes Paddle, card handling and a merchant of record. Nothing
 //!   here takes payments.
 //! - it has a refund policy. There is nothing to refund.
@@ -98,6 +99,20 @@ pub fn Landing() -> impl IntoView {
                     class="w-full h-12 inline-flex items-center justify-center rounded-full
                            bg-action text-canvas text-body font-semibold no-underline"
                 />
+                // A link, not a second button. One primary action was a
+                // deliberate choice and still is; this is the shortcut for
+                // somebody who already knows they have no account, and it
+                // skips the step of signing in first to find "Register"
+                // on Keycloak's own screen.
+                <p class="mt-4 text-caption text-ink-48">
+                    "New here? "
+                    <ServerLink
+                        href="/signup"
+                        label="Create an account"
+                        testid="signup"
+                        class="text-action no-underline"
+                    />
+                </p>
             </Column>
         </section>
 
@@ -152,15 +167,6 @@ pub fn Landing() -> impl IntoView {
                 </div>
                 <div class="rounded-lg bg-parchment p-4 mt-8 text-caption text-ink-48 break-all">
                     "notion-caldav-portal.opendiy.vn/calendars/..."
-                </div>
-            </Column>
-        </section>
-
-        <section class="bg-parchment py-16">
-            <Column>
-                <div class="flex gap-5 text-caption">
-                    <A href="/privacy" attr:class="text-action no-underline">"Privacy"</A>
-                    <A href="/terms" attr:class="text-action no-underline">"Terms"</A>
                 </div>
             </Column>
         </section>
@@ -245,19 +251,31 @@ pub fn Privacy() -> impl IntoView {
                  path created for it, and a display name."
             </p>
             <p>
-                // Changed, and the only sentence in this policy that is not
-                // the original. It read: "Only a salted hash (Argon2) of the
-                // password is stored — the plaintext is shown to you once, at
-                // creation time, and never again." That is true of
-                // notion-caldav-saas and false here, and a privacy policy
-                // that misstates how a credential is stored is the one kind
-                // of copy that must not be pasted.
+                // The only paragraph in this policy that is not the original
+                // copy, and it has now been wrong twice -- which is the point
+                // of this note.
+                //
+                // notion-caldav-saas says: "Only a salted hash (Argon2) of
+                // the password is stored -- the plaintext is shown to you
+                // once, at creation time, and never again." True there, false
+                // here, so it was rewritten when this page was copied over.
+                //
+                // The rewrite then described two copies, a plaintext one in
+                // the portal and an Argon2 hash in the calendar server. That
+                // became false the day the hash was removed and the portal's
+                // copy dropped, and it survived the change because nothing
+                // links a schema migration to the sentence describing it.
+                //
+                // A privacy policy that misstates how a credential is stored
+                // is the one kind of copy that must not go stale. If the
+                // storage changes again, this paragraph changes in the same
+                // commit.
                 <b>"CalDAV credentials: "</b>
                 "we generate a random username/password for your account so you can subscribe
-                 from Apple/Google Calendar or any CalDAV client. We store the password itself,
-                 not only a hash, so that it can be shown to you again whenever you return.
-                 The calendar server separately stores a salted Argon2 hash, and that is the
-                 copy a login is checked against."
+                 from Apple/Google Calendar or any CalDAV client. We store the password itself
+                 rather than a hash of it, so that it can be shown to you again whenever you
+                 return. It is kept in one place, the calendar server, and that same stored
+                 value is what a login is checked against."
             </p>
 
             <Heading text="What we don't collect"/>

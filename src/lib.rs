@@ -236,9 +236,15 @@ pub fn App() -> impl IntoView {
                     <Route path=StaticSegment("") view=pages::legal::Landing/>
                     <Route path=StaticSegment("privacy") view=pages::legal::Privacy/>
                     <Route path=StaticSegment("terms") view=pages::legal::Terms/>
+                    <Route path=StaticSegment("guide") view=pages::guide::Guide/>
                     <Route path=StaticSegment("me") view=pages::me::Me/>
                 </Routes>
             </main>
+            // Outside <Routes>, so it is on every route including the 404,
+            // and so a page added later gets it without anyone remembering.
+            // The links used to live in the landing page's own markup, which
+            // is exactly how they became unreachable to everyone signed in.
+            <ui::Footer/>
         </Router>
     }
 }

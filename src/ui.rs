@@ -16,6 +16,65 @@
 //! thumb that is still on the glass.
 
 use leptos::prelude::*;
+use leptos_router::components::A;
+
+/// The same footer on every page, carrying the links that have to be
+/// reachable from everywhere.
+///
+/// Two things were wrong before this existed. The privacy and terms pages
+/// were written, routed, and linked only from the landing page -- so anyone
+/// signed in could not reach them at all, and those are exactly the pages
+/// somebody looks for *after* handing over their data rather than before.
+/// And `/me` had no route back to the landing page, so once signed in the
+/// description of what the product does was unreachable without editing the
+/// URL by hand.
+///
+/// `A` rather than `ServerLink`: every target here is a client-side route.
+/// The router owns `/`, `/privacy` and `/terms`; `rel="external"` exists for
+/// the axum routes it does not own, like `/signin`, and using it here would
+/// turn each of these into a full page load for nothing.
+///
+/// Modelled on the old app's `page_shell.rs`. Refund Policy is dropped: it is
+/// a real route there and would be a 404 here, and this service takes no
+/// payments so there would be nothing to put on the page anyway. A footer that
+/// advertises a missing page is worse than a shorter footer.
+#[component]
+pub fn Footer() -> impl IntoView {
+    view! {
+        <footer class="bg-parchment border-t border-hairline mt-12">
+            // One-word labels, and `whitespace-nowrap` on each.
+            //
+            // The old app spells these "Setup Guide", "Privacy Policy",
+            // "Terms of Service" -- it can, because its container is 720px
+            // wide. This column is capped at 430px on every screen, and the
+            // breakpoint that turns this row horizontal keys off the
+            // *viewport*, not the column: on a desktop the row goes
+            // horizontal and then four two-word links have to share 430px.
+            // Each one wrapped mid-phrase -- "Setup / Guide", "Terms of /
+            // Service" -- which only shows up by looking at it.
+            <Column class="py-8">
+                <div class="flex flex-col gap-4 text-caption
+                            sm:flex-row sm:items-center sm:justify-between">
+                    <span class="font-semibold text-ink">"NotionCal"</span>
+                    <nav class="flex gap-5">
+                        <A href="/" attr:class="text-action no-underline whitespace-nowrap">
+                            "Home"
+                        </A>
+                        <A href="/guide" attr:class="text-action no-underline whitespace-nowrap">
+                            "Guide"
+                        </A>
+                        <A href="/privacy" attr:class="text-action no-underline whitespace-nowrap">
+                            "Privacy"
+                        </A>
+                        <A href="/terms" attr:class="text-action no-underline whitespace-nowrap">
+                            "Terms"
+                        </A>
+                    </nav>
+                </div>
+            </Column>
+        </footer>
+    }
+}
 
 /// Indeterminate activity indicator. Sized in `em`, so it matches whatever
 /// text it sits beside; coloured `currentColor`, so it inherits the button's
