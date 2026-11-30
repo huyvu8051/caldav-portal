@@ -528,6 +528,28 @@ pub async fn paddle_webhook(
         .unwrap_or("active")
         .to_string();
 
+    // Link before applying. `apply` matches on billing_customer_id, and
+    // nothing else ever writes that column -- so without this the very first
+    // event matches zero rows and no account can ever become subscribed.
+    // `custom_data` is set by `checkout` and Paddle carries it from the
+    // transaction onto the subscription it creates.
+    if let Some((account_id, subscription_id)) = link_target(&event, &data) {
+        if customer.is_empty() {
+            tracing::warn!(
+                event,
+                "paddle webhook: linkable event carries no customer_id"
+            );
+        } else if let Err(e) = state
+            .db
+            .link_billing(account_id, &customer, subscription_id.as_deref())
+            .await
+        {
+            tracing::error!(error = %e, event, account_id, "paddle webhook: link failed");
+        } else {
+            tracing::info!(event, account_id, "paddle webhook: billing ids linked");
+        }
+    }
+
     match event.as_str() {
         "subscription.created" | "subscription.updated" | "subscription.activated" => {
             apply(&state, &customer, &status, &event).await
@@ -537,9 +559,111 @@ pub async fn paddle_webhook(
         "subscription.canceled" | "subscription.paused" | "subscription.past_due" => {
             apply(&state, &customer, &status, &event).await
         }
+        // Linked above, no status of its own to write.
+        "transaction.completed" => {}
         other => tracing::info!(event = other, "paddle webhook: no handler"),
     }
     axum::http::StatusCode::OK.into_response()
+}
+
+/// `(account_id, subscription_id)` for events that can establish the link.
+///
+/// Only the events a checkout produces: a renewal's `subscription.updated`
+/// carries no `custom_data`, and `subscription.canceled` must not re-link.
+/// The subscription id lives in a different field on each shape -- `data.id`
+/// on a subscription event, `data.subscription_id` on a transaction.
+fn link_target(event: &str, data: &serde_json::Value) -> Option<(i64, Option<String>)> {
+    let field = match event {
+        "subscription.created" | "subscription.activated" => "id",
+        "transaction.completed" => "subscription_id",
+        _ => return None,
+    };
+    let account_id = data.pointer("/custom_data/account_id").and_then(|v| {
+        v.as_str()
+            .and_then(|s| s.parse().ok())
+            .or_else(|| v.as_i64())
+    })?;
+    let subscription_id = data.get(field).and_then(|v| v.as_str()).map(str::to_string);
+    Some((account_id, subscription_id))
+}
+
+#[cfg(test)]
+mod link_target_tests {
+    use super::link_target;
+    use serde_json::json;
+
+    #[test]
+    fn a_checkout_subscription_links_by_account_id() {
+        let data = json!({"id": "sub_1", "custom_data": {"account_id": "42"}});
+        assert_eq!(
+            link_target("subscription.created", &data),
+            Some((42, Some("sub_1".into())))
+        );
+        assert_eq!(
+            link_target("subscription.activated", &data),
+            Some((42, Some("sub_1".into())))
+        );
+    }
+
+    #[test]
+    fn a_transaction_takes_the_subscription_id_from_its_own_field() {
+        // `data.id` here is the transaction, not the subscription -- reading
+        // it would write a txn_ id into billing_subscription_id.
+        let data = json!({
+            "id": "txn_1",
+            "subscription_id": "sub_1",
+            "custom_data": {"account_id": "42"}
+        });
+        assert_eq!(
+            link_target("transaction.completed", &data),
+            Some((42, Some("sub_1".into())))
+        );
+    }
+
+    #[test]
+    fn a_renewal_or_cancellation_never_relinks() {
+        // These arrive without custom_data in practice; the event filter is
+        // the real guard, so assert it holds even when custom_data is present.
+        let data = json!({"id": "sub_1", "custom_data": {"account_id": "42"}});
+        for e in [
+            "subscription.updated",
+            "subscription.canceled",
+            "subscription.paused",
+            "subscription.past_due",
+            "transaction.paid",
+        ] {
+            assert_eq!(link_target(e, &data), None, "{e}");
+        }
+    }
+
+    #[test]
+    fn no_usable_account_id_means_no_link() {
+        for data in [
+            json!({"id": "sub_1"}),
+            json!({"id": "sub_1", "custom_data": {}}),
+            json!({"id": "sub_1", "custom_data": {"account_id": "not-a-number"}}),
+            json!({"id": "sub_1", "custom_data": {"account_id": null}}),
+        ] {
+            assert_eq!(link_target("subscription.created", &data), None, "{data}");
+        }
+    }
+
+    #[test]
+    fn a_numeric_account_id_is_accepted_too() {
+        // We send a string, but nothing stops Paddle echoing it as a number.
+        let data = json!({"id": "sub_1", "custom_data": {"account_id": 42}});
+        assert_eq!(
+            link_target("subscription.created", &data),
+            Some((42, Some("sub_1".into())))
+        );
+    }
+
+    #[test]
+    fn a_missing_subscription_id_still_links_the_customer() {
+        // link_billing COALESCEs, so None leaves any existing id alone.
+        let data = json!({"custom_data": {"account_id": "42"}});
+        assert_eq!(link_target("subscription.created", &data), Some((42, None)));
+    }
 }
 
 async fn apply(state: &ServerState, customer: &str, status: &str, event: &str) {
