@@ -38,23 +38,40 @@ const SUBSCRIBED: &[&str] = &["trialing", "active", "lifetime_free"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AccessLevel {
-    Unlimited,
+    /// Paying, or granted. No cap, and nothing to sell.
+    Subscribed,
+    /// Inside the free trial, with the day it ends.
+    ///
+    /// Split out from a single `Unlimited` because the two differ in the
+    /// only place that matters to a person reading the page: one of them
+    /// stops. Collapsed together, `/me` could say nothing at all during the
+    /// trial without saying something false about a paying account -- so it
+    /// said nothing, and somebody on trial had no way to learn they were on
+    /// one, or when it ran out.
+    Trial { ends: DateTime<Utc> },
     /// Past the trial and not subscribed. `used` can exceed `limit`: an
     /// account that filled up before the trial ended is over, not reset to
     /// the cap, and the difference matters to what the page says.
-    Quota {
-        used: i64,
-        limit: i64,
-    },
+    Quota { used: i64, limit: i64 },
 }
 
 impl AccessLevel {
     /// Whether another event may be added.
     pub fn has_room(&self) -> bool {
         match self {
-            AccessLevel::Unlimited => true,
+            AccessLevel::Subscribed | AccessLevel::Trial { .. } => true,
             AccessLevel::Quota { used, limit } => used < limit,
         }
+    }
+
+    /// Whether there is anything left to sell this account.
+    ///
+    /// False only for an account already subscribed. A trial is still worth
+    /// offering an upgrade to -- that is a product decision and it is
+    /// recorded here rather than in the view, so the view cannot drift from
+    /// it quietly.
+    pub fn can_subscribe(&self) -> bool {
+        !matches!(self, AccessLevel::Subscribed)
     }
 }
 
@@ -79,8 +96,15 @@ pub fn access(
     now: DateTime<Utc>,
     events: i64,
 ) -> AccessLevel {
-    if SUBSCRIBED.contains(&status) || now < trial_end(trial_started_at) {
-        return AccessLevel::Unlimited;
+    if SUBSCRIBED.contains(&status) {
+        return AccessLevel::Subscribed;
+    }
+    // Order matters: a subscribed account inside its trial window is
+    // Subscribed, not Trial. Reversed, somebody who paid early would be
+    // told their access expires.
+    let ends = trial_end(trial_started_at);
+    if now < ends {
+        return AccessLevel::Trial { ends };
     }
     AccessLevel::Quota {
         used: events,
@@ -133,9 +157,12 @@ mod tests {
 
     #[test]
     fn a_fresh_account_is_inside_its_trial() {
+        let started = t(1);
         assert_eq!(
-            access("none", t(1), Utc::now(), 10_000),
-            AccessLevel::Unlimited,
+            access("none", started, Utc::now(), 10_000),
+            AccessLevel::Trial {
+                ends: trial_end(started)
+            },
             "the cap must not apply during the trial, however much is stored"
         );
     }
@@ -155,10 +182,34 @@ mod tests {
         for status in ["trialing", "active", "lifetime_free"] {
             assert_eq!(
                 access(status, started, Utc::now(), 10_000),
-                AccessLevel::Unlimited,
+                AccessLevel::Subscribed,
                 "{status} must count as subscribed"
             );
         }
+    }
+
+    #[test]
+    fn paying_early_is_subscribed_not_trialing() {
+        // The ordering inside `access`. Reversed, somebody who subscribed on
+        // day one would be told their access expires in June -- and the page
+        // would keep selling them something they had already bought.
+        let started = t(1);
+        assert_eq!(
+            access("active", started, Utc::now(), 0),
+            AccessLevel::Subscribed
+        );
+    }
+
+    #[test]
+    fn only_a_subscriber_has_nothing_left_to_buy() {
+        let started = t(1);
+        assert!(!access("active", started, Utc::now(), 0).can_subscribe());
+        assert!(
+            access("none", started, Utc::now(), 0).can_subscribe(),
+            "a trial is still worth offering an upgrade to"
+        );
+        assert!(access("none", t(400), Utc::now(), 5).can_subscribe());
+        assert!(access("none", t(400), Utc::now(), 10_000).can_subscribe());
     }
 
     #[test]
@@ -220,7 +271,7 @@ mod tests {
         let a_second_before = ends - chrono::Duration::seconds(1);
         assert_eq!(
             access("none", started, a_second_before, 10_000),
-            AccessLevel::Unlimited,
+            AccessLevel::Trial { ends },
             "still inside the trial one second before it ends"
         );
 

@@ -35,10 +35,15 @@ pub struct Credentials {
     /// here is how it would win.
     pub notion_broken: bool,
     pub links: Vec<CalendarLink>,
-    /// One line about the plan. Empty while unlimited and not worth saying.
+    /// One line about the plan. Always set -- see `plan_line`.
     pub plan: String,
-    /// Over the cap: connecting another database is refused.
+    /// Over the cap: connecting another database is refused. Drives the
+    /// emphasis on the row, not whether the row appears.
     pub plan_over: bool,
+    /// Whether to offer the upgrade. False only for an account that already
+    /// pays; a trial is still worth selling to, and that decision lives in
+    /// `AccessLevel::can_subscribe` so this cannot drift from it.
+    pub can_subscribe: bool,
 }
 
 /// Everything the server knows about the signed-in person, provisioning the
@@ -86,6 +91,7 @@ pub async fn my_credentials() -> Result<Option<Credentials>, ServerFnError> {
             links: links(&server, account_id).await?,
             plan: plan_line(&level),
             plan_over: !level.has_room(),
+            can_subscribe: level.can_subscribe(),
         }));
     }
 
@@ -131,6 +137,7 @@ pub async fn my_credentials() -> Result<Option<Credentials>, ServerFnError> {
             links: links(&server, account_id).await?,
             plan: plan_line(&level),
             plan_over: !level.has_room(),
+            can_subscribe: level.can_subscribe(),
         }));
     }
 
@@ -163,21 +170,34 @@ pub async fn my_credentials() -> Result<Option<Credentials>, ServerFnError> {
         links: links(&server, account_id).await?,
         plan: plan_line(&level),
         plan_over: !level.has_room(),
+        can_subscribe: level.can_subscribe(),
     }))
 }
 
-/// One line for the page. Empty while unlimited: a plan that is not in the
-/// way is not worth a row on a 430px screen.
+/// One line for the page. Never empty now.
+///
+/// It used to return "" for anything unlimited, which meant somebody on the
+/// trial saw no plan row at all: no sign they were on a trial, no end date,
+/// and then one day a cap and a button asking for money. Saying nothing is
+/// only kind when there is nothing to say, and "this stops on the 1st of
+/// June" is something to say.
 #[cfg(feature = "ssr")]
 fn plan_line(level: &crate::billing::AccessLevel) -> String {
+    use crate::billing::AccessLevel;
     match level {
-        crate::billing::AccessLevel::Unlimited => String::new(),
+        AccessLevel::Subscribed => "Subscribed. Thank you.".to_string(),
+        // The date, not "6 months left". A date can be checked against a
+        // calendar; a duration has to be re-derived every time it is read,
+        // and is wrong by a day as soon as it is rendered.
+        AccessLevel::Trial { ends } => {
+            format!("Free trial until {}.", ends.format("%-d %B %Y"))
+        }
         // Over reads as "N events, limit M" rather than "N of M": the count
         // is deliberately not clamped, and "2 of 1" is the result.
-        crate::billing::AccessLevel::Quota { used, limit } if used >= limit => {
+        AccessLevel::Quota { used, limit } if used >= limit => {
             format!("Free plan: {used} events, over the limit of {limit}. Connecting another database is paused.")
         }
-        crate::billing::AccessLevel::Quota { used, limit } => {
+        AccessLevel::Quota { used, limit } => {
             format!("Free plan: {used} of {limit} events.")
         }
     }
@@ -269,6 +289,7 @@ pub async fn rotate_password() -> Result<Credentials, ServerFnError> {
         links: links(&server, account_id).await?,
         plan: plan_line(&level),
         plan_over: !level.has_room(),
+        can_subscribe: level.can_subscribe(),
     })
 }
 
@@ -340,6 +361,7 @@ pub async fn unlink(link_id: i64) -> Result<Credentials, ServerFnError> {
         links: links(&server, account_id).await?,
         plan: plan_line(&level),
         plan_over: !level.has_room(),
+        can_subscribe: level.can_subscribe(),
     })
 }
 
@@ -539,9 +561,11 @@ fn CredentialCard(
             </p>
         </div>
 
-        // Empty while unlimited, so nothing shows during the trial.
-        <Show when=move || !credentials.get().plan.is_empty()>
-            <div
+        // No `Show` around this any more: the row is always worth drawing.
+        // It used to be hidden whenever `plan` was empty, which was exactly
+        // the trial, which is exactly when someone most needs to be told
+        // what they are on.
+        <div
                 data-testid="plan"
                 class=move || {
                     let base = "rounded-lg border border-hairline p-4 mt-10 text-caption ";
@@ -553,22 +577,38 @@ fn CredentialCard(
                 }
             >
                 <p>{move || credentials.get().plan}</p>
-                // Only once the cap is in the way. Offering it during the
-                // trial is asking for money before the thing has cost
-                // anything.
-                <Show when=move || credentials.get().plan_over>
-                    <ServerLink
-                        href="/billing/checkout"
-                        label="Subscribe"
-                        testid="subscribe"
-                        button=true
-                        class="w-full h-11 mt-3 inline-flex items-center justify-center
-                               rounded-full bg-action text-canvas text-body font-semibold
-                               no-underline"
-                    />
+                // Shown to anyone not already subscribed, trial included.
+                //
+                // Filled only when the cap is actually in the way. During
+                // the trial this sat directly above "Add a calendar" as a
+                // second full-width blue button, and the page then asked for
+                // money with the same weight it used to ask for the thing
+                // the money is for. Quiet here, loud once it matters --
+                // `plan_over` already decides the card's own emphasis.
+                <Show when=move || credentials.get().can_subscribe>
+                    {move || {
+                        let over = credentials.get().plan_over;
+                        let class = if over {
+                            "w-full h-11 mt-3 inline-flex items-center justify-center \
+                             rounded-full bg-action text-canvas text-body font-semibold \
+                             no-underline"
+                        } else {
+                            "w-full h-11 mt-3 inline-flex items-center justify-center \
+                             rounded-full bg-canvas border border-hairline text-action \
+                             text-body no-underline"
+                        };
+                        view! {
+                            <ServerLink
+                                href="/billing/checkout"
+                                label="Subscribe"
+                                testid="subscribe"
+                                button=true
+                                class=class
+                            />
+                        }
+                    }}
                 </Show>
             </div>
-        </Show>
 
         <Show when=move || credentials.get().notion_broken>
             <div data-testid="needs-reconnect"
