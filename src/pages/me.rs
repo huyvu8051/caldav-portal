@@ -42,6 +42,12 @@ pub struct Credentials {
     /// here is how it would win.
     pub notion_broken: bool,
     pub links: Vec<CalendarLink>,
+    /// Where to open the web calendar with the server and username already
+    /// filled, if one is deployed. Empty means no button.
+    ///
+    /// Built server-side: the password is deliberately not in it, so there is
+    /// nothing here that must not be in a URL.
+    pub webcaldav_url: String,
     /// One line about the plan. Always set -- see `plan_line`.
     pub plan: String,
     /// Over the cap: connecting another database is refused. Drives the
@@ -92,6 +98,11 @@ pub async fn my_credentials() -> Result<Option<Credentials>, ServerFnError> {
         return Ok(Some(Credentials {
             email: account.email,
             server: server.caldav_public_url.clone(),
+            webcaldav_url: webcaldav_link(
+                server.webcaldav_url.as_deref(),
+                &server.caldav_public_url,
+                u,
+            ),
             username: u.clone(),
             password,
             notion_broken: notion_broken(&server, account_id).await?,
@@ -138,6 +149,11 @@ pub async fn my_credentials() -> Result<Option<Credentials>, ServerFnError> {
         return Ok(Some(Credentials {
             email: again.email,
             server: server.caldav_public_url.clone(),
+            webcaldav_url: webcaldav_link(
+                server.webcaldav_url.as_deref(),
+                &server.caldav_public_url,
+                &u,
+            ),
             username: u,
             password,
             notion_broken: notion_broken(&server, account_id).await?,
@@ -171,6 +187,11 @@ pub async fn my_credentials() -> Result<Option<Credentials>, ServerFnError> {
     Ok(Some(Credentials {
         email: account.email,
         server: server.caldav_public_url.clone(),
+        webcaldav_url: webcaldav_link(
+            server.webcaldav_url.as_deref(),
+            &server.caldav_public_url,
+            &username,
+        ),
         username,
         password,
         notion_broken: notion_broken(&server, account_id).await?,
@@ -179,6 +200,75 @@ pub async fn my_credentials() -> Result<Option<Credentials>, ServerFnError> {
         plan_over: !level.has_room(),
         can_subscribe: level.can_subscribe(),
     }))
+}
+
+/// The hand-over link to the web calendar: server and username, no password.
+///
+/// Empty when no web calendar is configured, which is how the button stays
+/// off rather than pointing nowhere.
+///
+/// The password is left out on purpose and that is the whole design. It is
+/// the one secret in the set, and a secret in a URL is in the address bar,
+/// in history, in every screenshot and in any log that records a path. The
+/// person pastes it; the other two are what they would otherwise retype off
+/// a second tab.
+/// Takes the values, not the `ServerState`, so the rule is testable on its
+/// own -- the same reason `billing::access` does. The first version of this
+/// took `&ServerState`, which left its tests re-implementing the body and
+/// passing against a copy of the code rather than the code.
+fn webcaldav_link(base: Option<&str>, caldav_public_url: &str, username: &str) -> String {
+    use crate::notion_oauth::urlencode;
+    match base {
+        Some(base) => format!(
+            "{base}/?server={}&username={}",
+            urlencode(caldav_public_url),
+            urlencode(username)
+        ),
+        None => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod webcaldav_link_tests {
+    use super::webcaldav_link;
+
+    #[test]
+    fn no_web_calendar_means_no_link() {
+        // Empty is what keeps the button off the page entirely, rather than
+        // rendering one that goes nowhere.
+        assert_eq!(webcaldav_link(None, "https://caldav.opendiy.vn", "u11"), "");
+    }
+
+    #[test]
+    fn the_server_url_is_encoded() {
+        // The reason this shares notion_oauth's encoder instead of carrying
+        // its own: `:` and `/` have to go, and a laxer copy would produce a
+        // link that looks right until a port or a path reaches it.
+        assert_eq!(
+            webcaldav_link(
+                Some("https://webcaldav.opendiy.vn"),
+                "https://caldav.opendiy.vn:8443/dav",
+                "u11"
+            ),
+            "https://webcaldav.opendiy.vn/?server=https%3A%2F%2Fcaldav.opendiy.vn%3A8443%2Fdav&username=u11"
+        );
+    }
+
+    #[test]
+    fn a_username_with_an_ampersand_cannot_add_a_parameter() {
+        // caldav-rs refuses `/` and `%` in a username but not `&`, so a name
+        // could otherwise close the value and start a parameter of its own.
+        let got = webcaldav_link(Some("https://w.example"), "https://c.example", "a&b=c");
+        assert!(got.ends_with("&username=a%26b%3Dc"), "{got}");
+    }
+
+    #[test]
+    fn the_password_is_not_in_it() {
+        // The whole point of the design. Stated as a test so that adding it
+        // "for convenience" later has to delete an assertion that says why.
+        let got = webcaldav_link(Some("https://w.example"), "https://c.example", "u11");
+        assert!(!got.contains("password") && !got.contains("pass="), "{got}");
+    }
 }
 
 /// One line for the page. Never empty now.
@@ -294,6 +384,11 @@ pub async fn rotate_password() -> Result<Credentials, ServerFnError> {
     Ok(Credentials {
         email: account.email,
         server: server.caldav_public_url.clone(),
+        webcaldav_url: webcaldav_link(
+            server.webcaldav_url.as_deref(),
+            &server.caldav_public_url,
+            &username,
+        ),
         username,
         password,
         notion_broken: notion_broken(&server, account_id).await?,
@@ -366,6 +461,11 @@ pub async fn unlink(link_id: i64) -> Result<Credentials, ServerFnError> {
     Ok(Credentials {
         email: account.email,
         server: server.caldav_public_url.clone(),
+        webcaldav_url: webcaldav_link(
+            server.webcaldav_url.as_deref(),
+            &server.caldav_public_url,
+            &username,
+        ),
         username,
         password,
         notion_broken: notion_broken(&server, account_id).await?,
@@ -600,6 +700,32 @@ fn CredentialCard(
             <p class="mt-2 text-fine text-ink-48">
                 "Changing it signs out any device using the old one."
             </p>
+
+            // Opens the web calendar with the server and user name already in
+            // its form. The password is not in that link and will not be: it
+            // is the one secret here, and a URL is the worst place to put one
+            // -- address bar, history, every screenshot, any log that records
+            // a path.
+            //
+            // A plain anchor with `rel="external"`, not `A`: that is another
+            // origin, and the router would try to own the navigation.
+            <Show when=move || !credentials.get().webcaldav_url.is_empty()>
+                <a
+                    href=move || credentials.get().webcaldav_url
+                    rel="external noopener"
+                    data-testid="open-webcaldav"
+                    class="w-full h-11 mt-4 inline-flex items-center justify-center gap-1
+                           rounded-full bg-canvas border border-hairline text-action
+                           text-body no-underline"
+                >
+                    <span class="material-symbols-outlined text-[16px]"
+                          aria-hidden="true">"calendar_month"</span>
+                    "Open the web calendar"
+                </a>
+                <p class="mt-2 text-fine text-ink-48">
+                    "The address and user name are filled in. Copy the password above."
+                </p>
+            </Show>
         </div>
 
         // No `Show` around this any more: the row is always worth drawing.

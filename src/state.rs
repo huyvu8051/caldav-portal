@@ -16,6 +16,12 @@ pub struct ServerState {
     /// from the admin URL: that one points at a port on a loopback or cluster
     /// address, and is never reachable from a phone.
     pub caldav_public_url: String,
+    /// The web calendar to hand somebody over to, if one is deployed.
+    ///
+    /// `None` and the button does not appear -- the same shape as the Paddle
+    /// config: a half-wired feature that renders a link to nowhere is worse
+    /// than one that is absent.
+    pub webcaldav_url: Option<String>,
     /// Whether to mark the session cookie `Secure`. False over plain HTTP in
     /// development, where marking it would have the browser drop it and the
     /// login would silently never stick.

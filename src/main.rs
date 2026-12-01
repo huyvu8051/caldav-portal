@@ -82,6 +82,11 @@ async fn main() -> anyhow::Result<()> {
         notion,
         caldav_public_url: env::var("CALDAV_PUBLIC_URL")
             .map_err(|_| anyhow::anyhow!("CALDAV_PUBLIC_URL is not set (what a phone types in)"))?,
+        // Optional: without it `/me` simply does not offer the web calendar.
+        webcaldav_url: env::var("WEBCALDAV_URL")
+            .ok()
+            .map(|u| u.trim_end_matches('/').to_string())
+            .filter(|u| !u.is_empty()),
         // Driven by the origin rather than guessed: marking the cookie Secure
         // over plain http has the browser drop it, and the login then fails
         // by silently never sticking.

@@ -110,7 +110,12 @@ impl NotionOauth {
 
 /// Percent-encoding for query values. Small enough not to be worth a
 /// dependency, and the alphabet is the unreserved set from RFC 3986.
-fn urlencode(s: &str) -> String {
+///
+/// `pub(crate)` because `/me` builds a hand-over link to the web calendar
+/// with it. A second copy would be the kind that drifts: this one encodes
+/// `:` and `/`, and a link built by a laxer twin would still look right
+/// until a server URL with a port reached it.
+pub(crate) fn urlencode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         match b {
