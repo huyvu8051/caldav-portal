@@ -17,6 +17,11 @@ pub struct CalendarLink {
     /// Where this calendar lives in Notion. Empty when the link predates
     /// template duplication and has no database recorded.
     pub notion_url: String,
+    /// The Notion database id as stored, not as a URL. Empty for a link
+    /// that predates duplication.
+    pub notion_database_id: String,
+    /// Which Notion grant this syncs through.
+    pub notion_connection_id: i64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -224,8 +229,11 @@ async fn links(
             // the form Notion's own links use.
             notion_url: l
                 .notion_database_id
+                .clone()
                 .map(|id| format!("https://notion.so/{}", id.replace('-', "")))
                 .unwrap_or_default(),
+            notion_database_id: l.notion_database_id.unwrap_or_default(),
+            notion_connection_id: l.notion_connection_id,
         })
         .collect())
 }
@@ -396,12 +404,42 @@ pub(crate) async fn session() -> Result<Option<(crate::state::ServerState, i64)>
 #[component]
 fn Notice() -> impl IntoView {
     let query = use_query_map();
-    let state = Signal::derive(move || query.read().get("notion").unwrap_or_default());
+    // Read once and untracked. This says what just happened, which is not a
+    // property of the URL -- reading it reactively would make the message
+    // vanish the instant the query is stripped below.
+    let state = StoredValue::new(query.read_untracked().get("notion").unwrap_or_default());
+
+    // Strip `?notion=...` from the address bar, after rendering.
+    //
+    // Nothing used to: the callback redirects to /me?notion=connected and
+    // the parameter stayed, so "Calendar created." came back on every
+    // reload of that URL, and on every return to a bookmark of it. A
+    // sentence about something that happened once, shown as though it were
+    // still true -- the day after, it is simply false.
+    //
+    // replaceState rather than a router navigation: this changes nothing
+    // the page renders from, and a navigate() would remount the view and
+    // re-fetch the credentials to achieve the same address bar.
+    #[cfg(feature = "hydrate")]
+    Effect::new(move |_| {
+        if state.get_value().is_empty() {
+            return;
+        }
+        if let Some(w) = web_sys::window() {
+            if let Ok(h) = w.history() {
+                let path = w
+                    .location()
+                    .pathname()
+                    .unwrap_or_else(|_| "/me".to_string());
+                let _ = h.replace_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some(&path));
+            }
+        }
+    });
 
     view! {
-        <Show when=move || !state.get().is_empty()>
+        <Show when=move || !state.get_value().is_empty()>
             {move || {
-                let (tone, text): (&str, &str) = match state.get().as_str() {
+                let (tone, text): (&str, &str) = match state.get_value().as_str() {
                     "connected" => ("ok", "Calendar created."),
                     "reconnected" => ("ok", "Reconnected. Syncing will resume within a minute."),
                     // The one worth explaining rather than reporting: it is
@@ -691,9 +729,43 @@ fn LinkList(
                         let notion = l.notion_url.clone();
                         let has_notion = !notion.is_empty();
                         let id = l.id;
+                        // The ids, because the names can be identical. Two
+                        // calendars duplicated from one Notion template
+                        // inherit that template's title, and until the name
+                        // is disambiguated at creation the list shows the
+                        // same word twice with nothing to choose between.
+                        //
+                        // Database id in full, dashes and all, because that
+                        // is the form Notion's own API and error messages
+                        // use -- stripping them to match the URL would make
+                        // it unsearchable in the place it is needed.
+                        let db_id = l.notion_database_id.clone();
+                        let conn_id = l.notion_connection_id;
                         view! {
                             <div>
                                 <CopyRow label=l.name.clone() value=url testid="link-url"/>
+                                <dl
+                                    data-testid="link-meta"
+                                    class="px-4 pb-2 -mt-1 text-caption text-ink-48
+                                           grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5"
+                                >
+                                    <dt>"Link"</dt>
+                                    <dd class="tabular-nums">{id}</dd>
+                                    <dt>"Connection"</dt>
+                                    <dd class="tabular-nums">{conn_id}</dd>
+                                    <Show when={
+                                        let has = !db_id.is_empty();
+                                        move || has
+                                    }>
+                                        <dt>"Database"</dt>
+                                        // break-all: a Notion id is 36
+                                        // characters and the column is
+                                        // capped at 430px, so it has to be
+                                        // allowed to wrap mid-string or it
+                                        // pushes the page sideways.
+                                        <dd class="break-all font-mono">{db_id.clone()}</dd>
+                                    </Show>
+                                </dl>
                                 <Show when=move || has_notion>
                                     // Opens in Notion. `rel="external"` is not
                                     // needed -- the router only intercepts

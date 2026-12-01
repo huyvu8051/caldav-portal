@@ -57,7 +57,10 @@ console_error_panic_hook = { version = "0.1", optional = true }
 # The clipboard, for the copy buttons on the credential rows. Through
 # web-sys rather than an inline onclick string, so a mistake is a compile
 # error instead of a button that silently does nothing.
-web-sys = { version = "0.3", features = ["Window", "Navigator", "Clipboard"], optional = true }
+# History/Location too: the Notion callback lands on /me?notion=..., and the
+# banner that reads it has to be shown once, not on every reload of a URL
+# somebody may well bookmark.
+web-sys = { version = "0.3", features = ["Window", "Navigator", "Clipboard", "History", "Location"], optional = true }
 
 [features]
 ssr = [

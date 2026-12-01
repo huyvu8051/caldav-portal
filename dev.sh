@@ -58,4 +58,18 @@ fi
 
 echo "==> portal"
 echo "    http://localhost:8091"
-exec cargo leptos watch
+# LEPTOS_HASH_FILES=false, and this is not a preference.
+#
+# `hash-files = true` in Cargo.toml is right for the release image: the
+# bundle filenames carry a content hash so a deploy cannot be served a
+# cached one. Under `watch` it is a trap. cargo-leptos writes the hashes to
+# target/debug/hash.txt on a full build and the watcher never regenerates
+# it, so the server keeps emitting HTML that points at the hashed copy from
+# whenever that file was written, while the rebuilt bundle sits next to it
+# under its unhashed name, unserved.
+#
+# The failure is silent and specifically misleading: SSR output updates on
+# every change, so text and layout look correct, while every bit of
+# client-side behaviour comes from an hour-old wasm. A browser check of
+# anything interactive proves nothing until this is off.
+exec env LEPTOS_HASH_FILES=false cargo leptos watch

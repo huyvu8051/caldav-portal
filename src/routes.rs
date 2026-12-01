@@ -390,18 +390,31 @@ async fn link_duplicated(
     );
     let collection = format!("/calendars/{username}/{slug}/");
 
+    // Every duplication of one template inherits that template's title, so
+    // connecting twice produced two calendars both called "notion-bridge
+    // calendar". In the portal each row at least carries its own URL; on a
+    // phone there is nothing underneath the name at all, and the list shows
+    // the same word twice.
+    //
+    // Disambiguated here rather than in the view, because this string is
+    // also the CalDAV display name -- fixing it at the point of display
+    // would leave the collision in every calendar client.
+    let taken: Vec<String> = server
+        .db
+        .links(account_id)
+        .await
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|l| l.display_name)
+        .collect();
+    let title = unique_display_name(&db.title, &taken);
+
     // Claim first, create second -- the database decides a race, and the
     // unique index on (account, database) makes a replayed callback find the
     // link already there instead of making a second calendar.
     let Some(link_id) = server
         .db
-        .claim_link(
-            account_id,
-            connection_id,
-            database_id,
-            &db.title,
-            &collection,
-        )
+        .claim_link(account_id, connection_id, database_id, &title, &collection)
         .await
         .map_err(|e| e.to_string())?
     else {
@@ -410,7 +423,7 @@ async fn link_duplicated(
 
     let client = crate::caldav_client::CaldavClient::new(&server.caldav_public_url);
     let outcome = client
-        .make_calendar(&username, &password, &collection, &db.title)
+        .make_calendar(&username, &password, &collection, &title)
         .await;
 
     match decide(outcome) {
@@ -677,6 +690,88 @@ async fn apply(state: &ServerState, customer: &str, status: &str, event: &str) {
         Ok(0) => tracing::debug!(event, "paddle webhook: customer not ours"),
         Ok(n) => tracing::info!(event, status, rows = n, "paddle webhook applied"),
         Err(e) => tracing::error!(error = %e, event, "paddle webhook: write failed"),
+    }
+}
+
+/// `wanted`, or the first "`wanted` N" that is not already in use.
+///
+/// Takes the names rather than a database handle, so the rule is testable
+/// without Postgres -- the same reason `billing::access` takes values.
+///
+/// Smallest free N from 2, so removing "X 2" and connecting again reuses it
+/// instead of counting on to "X 4". A list of calendars that skips numbers
+/// reads as though something was lost.
+///
+/// Not unique-constrained, and deliberately not: two callbacks racing can
+/// still land on the same name, which costs a confusing label. Enforcing it
+/// in the schema would cost a refused connection, which is worse, and the
+/// constraints that do exist -- on (account, database) and on the collection
+/// URI -- already stop the two outcomes that matter.
+fn unique_display_name(wanted: &str, taken: &[String]) -> String {
+    let wanted = wanted.trim();
+    if !taken.iter().any(|t| t == wanted) {
+        return wanted.to_string();
+    }
+    (2..)
+        .map(|n| format!("{wanted} {n}"))
+        .find(|candidate| !taken.contains(candidate))
+        .expect("the range is unbounded")
+}
+
+#[cfg(test)]
+mod display_name_tests {
+    use super::unique_display_name;
+
+    fn v(names: &[&str]) -> Vec<String> {
+        names.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn an_unused_name_is_left_alone() {
+        assert_eq!(unique_display_name("Work", &v(&[])), "Work");
+        assert_eq!(unique_display_name("Work", &v(&["Home"])), "Work");
+    }
+
+    #[test]
+    fn the_second_copy_is_numbered() {
+        // The case that prompted this: the same template duplicated twice.
+        assert_eq!(
+            unique_display_name("notion-bridge calendar", &v(&["notion-bridge calendar"])),
+            "notion-bridge calendar 2"
+        );
+    }
+
+    #[test]
+    fn it_counts_past_the_copies_that_exist() {
+        assert_eq!(
+            unique_display_name("Work", &v(&["Work", "Work 2", "Work 3"])),
+            "Work 4"
+        );
+    }
+
+    #[test]
+    fn a_gap_is_filled_rather_than_skipped() {
+        // "Work 2" was disconnected. Jumping to "Work 4" would leave a list
+        // that reads as though a calendar went missing.
+        assert_eq!(
+            unique_display_name("Work", &v(&["Work", "Work 3"])),
+            "Work 2"
+        );
+    }
+
+    #[test]
+    fn a_name_that_already_looks_numbered_is_not_special() {
+        // "Work 2" is just a title. Connecting it twice gives "Work 2 2",
+        // which is ugly and honest; parsing the trailing digits would rename
+        // somebody's calendar to "Work 3" and claim it was the second copy.
+        assert_eq!(unique_display_name("Work 2", &v(&["Work 2"])), "Work 2 2");
+    }
+
+    #[test]
+    fn surrounding_space_does_not_make_a_name_distinct() {
+        // Notion titles arrive with whatever the user typed. "  Work  " and
+        // "Work" are the same name to anyone reading the list.
+        assert_eq!(unique_display_name("  Work  ", &v(&["Work"])), "Work 2");
     }
 }
 

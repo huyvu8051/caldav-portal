@@ -26,6 +26,10 @@ pub struct CalendarLink {
     /// The Notion database this calendar is bound to, for the link that
     /// opens it. `None` only for links made before duplication existed.
     pub notion_database_id: Option<String>,
+    /// Which grant this calendar syncs through. Shown on `/me`: with two
+    /// calendars duplicated from one template the names match, and the ids
+    /// are the only thing that tells them apart.
+    pub notion_connection_id: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -311,7 +315,8 @@ impl Db {
 
     pub async fn links(&self, account_id: i64) -> Result<Vec<CalendarLink>> {
         let rows = sqlx::query(
-            "SELECT id, display_name, caldav_calendar_uri, notion_database_id
+            "SELECT id, display_name, caldav_calendar_uri, notion_database_id,
+                    notion_connection_id
              FROM calendar_link WHERE account_id = $1 ORDER BY created_at",
         )
         .bind(account_id)
@@ -324,6 +329,7 @@ impl Db {
                 display_name: r.get("display_name"),
                 calendar_uri: r.get("caldav_calendar_uri"),
                 notion_database_id: r.get("notion_database_id"),
+                notion_connection_id: r.get("notion_connection_id"),
             })
             .collect())
     }
