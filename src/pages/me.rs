@@ -22,6 +22,8 @@ pub struct CalendarLink {
     pub notion_database_id: String,
     /// Which Notion grant this syncs through.
     pub notion_connection_id: i64,
+    /// The workspace that grant was given in.
+    pub notion_workspace_name: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -234,6 +236,7 @@ async fn links(
                 .unwrap_or_default(),
             notion_database_id: l.notion_database_id.unwrap_or_default(),
             notion_connection_id: l.notion_connection_id,
+            notion_workspace_name: l.notion_workspace_name,
         })
         .collect())
 }
@@ -666,6 +669,28 @@ fn CredentialCard(
         </Show>
 
         <h2 class="text-tagline font-semibold mt-10 mb-2">"Calendars"</h2>
+        // A failed disconnect used to show nothing at all: `shown` keeps the
+        // last good Credentials and drops the Err, so the row stayed put and
+        // the button read as dead. The calendar server answering 405 looked
+        // exactly like a missed tap.
+        // Inline, not `ErrorBox`: that one is the whole-page "Something went
+        // wrong" with a way back, and the page is fine -- one row's button
+        // is not.
+        <Show when=move || disconnect.value().get().is_some_and(|r| r.is_err())>
+            <div
+                data-testid="unlink-error"
+                class="rounded-lg bg-canvas border border-hairline p-4 mb-4 text-caption"
+            >
+                {move || {
+                    disconnect
+                        .value()
+                        .get()
+                        .and_then(|r| r.err())
+                        .map(|e| format!("The calendar was not disconnected: {e}"))
+                        .unwrap_or_default()
+                }}
+            </div>
+        </Show>
         <LinkList
             disconnect=disconnect
             links=Signal::derive(move || credentials.get().links)
@@ -741,6 +766,10 @@ fn LinkList(
                         // it unsearchable in the place it is needed.
                         let db_id = l.notion_database_id.clone();
                         let conn_id = l.notion_connection_id;
+                        let workspace = l.notion_workspace_name.clone();
+                        // Per row, not per list: confirming one calendar
+                        // must not arm the button on every other one.
+                        let confirming = RwSignal::new(false);
                         view! {
                             <div>
                                 <CopyRow label=l.name.clone() value=url testid="link-url"/>
@@ -749,10 +778,18 @@ fn LinkList(
                                     class="px-4 pb-2 -mt-1 text-caption text-ink-48
                                            grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5"
                                 >
-                                    <dt>"Link"</dt>
-                                    <dd class="tabular-nums">{id}</dd>
-                                    <dt>"Connection"</dt>
-                                    <dd class="tabular-nums">{conn_id}</dd>
+                                    // Workspace first, and named. "Connection
+                                    // 2" is a number with no referent; the
+                                    // workspace is what makes it obvious why
+                                    // two calendars share one grant, and what
+                                    // revoking it in Notion would cost.
+                                    <dt>"Workspace"</dt>
+                                    <dd>
+                                        {workspace.clone()}
+                                        <span class="text-ink-48">
+                                            {format!(" (connection {conn_id})")}
+                                        </span>
+                                    </dd>
                                     <Show when={
                                         let has = !db_id.is_empty();
                                         move || has
@@ -765,6 +802,8 @@ fn LinkList(
                                         // pushes the page sideways.
                                         <dd class="break-all font-mono">{db_id.clone()}</dd>
                                     </Show>
+                                    <dt>"Link"</dt>
+                                    <dd class="tabular-nums">{id}</dd>
                                 </dl>
                                 <Show when=move || has_notion>
                                     // Opens in Notion. `rel="external"` is not
@@ -785,26 +824,88 @@ fn LinkList(
                                         "Open in Notion"
                                     </a>
                                 </Show>
-                                // Disconnect. Deliberately quiet -- `text-ink-48`
-                                // rather than a destructive red -- because the
-                                // destructive reading is the wrong one: the
-                                // Notion database stays, and only the calendar
-                                // and this row go.
-                                <button
-                                    type="button"
-                                    data-testid="unlink"
-                                    disabled=move || disconnect.pending().get()
-                                    on:click=move |_| {
-                                        disconnect.dispatch(id);
+                                // Disconnect, in two steps.
+                                //
+                                // It deletes the calendar and every event in
+                                // it, and caldav-rs has no undo -- the row and
+                                // the collection both go. One stray tap on a
+                                // phone is not a decision.
+                                //
+                                // In-page rather than `window.confirm`: that
+                                // blocks the event loop, cannot be styled to
+                                // say which calendar is going, and cannot be
+                                // exercised by anything driving the browser.
+                                //
+                                // Still quiet in the first step. The scary
+                                // wording belongs on the step that does the
+                                // thing, not on the one that asks.
+                                <Show
+                                    when=move || confirming.get()
+                                    fallback=move || view! {
+                                        <button
+                                            type="button"
+                                            data-testid="unlink"
+                                            on:click=move |_| confirming.set(true)
+                                            class="px-4 pb-3 -mt-1 inline-flex items-center gap-1
+                                                   text-caption text-ink-48 bg-transparent
+                                                   border-0 h-11 cursor-pointer"
+                                        >
+                                            <span class="material-symbols-outlined text-[16px]"
+                                                  aria-hidden="true">"link_off"</span>
+                                            "Disconnect"
+                                        </button>
                                     }
-                                    class="px-4 pb-3 -mt-1 inline-flex items-center gap-1
-                                           text-caption text-ink-48 bg-transparent border-0
-                                           h-11 cursor-pointer disabled:opacity-50"
                                 >
-                                    <span class="material-symbols-outlined text-[16px]"
-                                          aria-hidden="true">"link_off"</span>
-                                    "Disconnect"
-                                </button>
+                                    <div data-testid="unlink-confirm" class="px-4 pb-3 -mt-1">
+                                        // Says what goes and what stays. "Are
+                                        // you sure?" asks a question the
+                                        // reader cannot answer.
+                                        <p class="text-caption text-ink mb-2">
+                                            "Remove this calendar and the events in it? \
+                                             The Notion database is not touched."
+                                        </p>
+                                        <div class="flex gap-2">
+                                            <button
+                                                type="button"
+                                                data-testid="unlink-yes"
+                                                disabled=move || disconnect.pending().get()
+                                                on:click=move |_| {
+                                                    disconnect.dispatch(id);
+                                                }
+                                                // No red. `lib.rs` sets one
+                                                // accent and says it is
+                                                // non-negotiable, so a
+                                                // destructive colour would be
+                                                // a second one. The weight is
+                                                // carried by the wording and
+                                                // by making this the step you
+                                                // have to arrive at.
+                                                class="h-11 px-4 inline-flex items-center
+                                                       justify-center rounded-full border
+                                                       border-hairline bg-canvas text-caption
+                                                       text-action cursor-pointer
+                                                       disabled:opacity-50"
+                                            >
+                                                {move || if disconnect.pending().get() {
+                                                    "Removing…"
+                                                } else {
+                                                    "Remove calendar"
+                                                }}
+                                            </button>
+                                            <button
+                                                type="button"
+                                                data-testid="unlink-no"
+                                                on:click=move |_| confirming.set(false)
+                                                class="h-11 px-4 inline-flex items-center
+                                                       justify-center rounded-full
+                                                       bg-transparent border-0 text-caption
+                                                       text-action cursor-pointer"
+                                            >
+                                                "Cancel"
+                                            </button>
+                                        </div>
+                                    </div>
+                                </Show>
                             </div>
                         }
                     }

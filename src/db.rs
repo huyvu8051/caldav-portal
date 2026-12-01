@@ -30,6 +30,10 @@ pub struct CalendarLink {
     /// calendars duplicated from one template the names match, and the ids
     /// are the only thing that tells them apart.
     pub notion_connection_id: i64,
+    /// The workspace that grant was given in. "Connection 2" answers no
+    /// question anybody has; the workspace name answers the one they do --
+    /// why two calendars share a connection, and what revoking it costs.
+    pub notion_workspace_name: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -323,9 +327,11 @@ impl Db {
 
     pub async fn links(&self, account_id: i64) -> Result<Vec<CalendarLink>> {
         let rows = sqlx::query(
-            "SELECT id, display_name, caldav_calendar_uri, notion_database_id,
-                    notion_connection_id
-             FROM calendar_link WHERE account_id = $1 ORDER BY created_at",
+            "SELECT l.id, l.display_name, l.caldav_calendar_uri, l.notion_database_id,
+                    l.notion_connection_id, c.workspace_name
+             FROM calendar_link l
+             JOIN notion_connection c ON c.id = l.notion_connection_id
+             WHERE l.account_id = $1 ORDER BY l.created_at",
         )
         .bind(account_id)
         .fetch_all(&self.pool)
@@ -338,6 +344,7 @@ impl Db {
                 calendar_uri: r.get("caldav_calendar_uri"),
                 notion_database_id: r.get("notion_database_id"),
                 notion_connection_id: r.get("notion_connection_id"),
+                notion_workspace_name: r.get("workspace_name"),
             })
             .collect())
     }
