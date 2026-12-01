@@ -145,12 +145,6 @@ it logs at debug and looked like nothing was wrong.
   whether Paddle emits `subscription.updated` for the transition to
   `past_due` is unverified. The portal does subscribe `subscription.past_due`
   directly, which the old app does not.
-- **No refund policy page.** Paddle approves a domain only if the site
-  links to or contains terms of service, a privacy notice, **and** a
-  refund policy. The portal has `/terms` and `/privacy`; it has no
-  `/refund`, and `/terms` does not mention refunds. Sandbox approved
-  `notion-caldav-portal.opendiy.vn` instantly anyway; live will not. What
-  the policy says is a business decision, so it is not written here.
 - No live product or price for the portal yet.
 - A real checkout has not been run. It needs a test card entered by hand
   at `/billing/checkout` while signed in.
@@ -168,6 +162,26 @@ unapproved `checkout.url` answers
 Paddle does not error -- it falls back to the account's default payment
 link, which here is **the old app's domain**, and the buyer lands on the
 wrong product's site.
+
+## The policy pages
+
+Paddle approves a domain only if the site links to or contains terms of
+service, a privacy notice **and** a refund policy. Sandbox approved the
+subdomain instantly without checking; live will check.
+
+`/terms`, `/privacy` and `/refund`, all linked from the footer on every
+page. The refund window is **14 days, no reason required**, matching what
+Paddle's own buyer terms lead people to expect for a digital
+subscription; renewals get the same window.
+
+`/terms` said "the Service is free. There is no subscription, no card,
+and nothing to cancel" until billing shipped. It now states the 6-month
+trial, the 200-event free tier, and that Paddle is the seller of record.
+
+Those two numbers are `billing.rs`'s `TRIAL_MONTHS` and
+`FREE_EVENT_QUOTA`, written out as prose on a public page. Change one
+without the other and the site publishes a promise the code does not
+keep; `legal.rs`'s module doc says so too.
 
 ## Multiple gateways
 
