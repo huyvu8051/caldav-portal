@@ -835,6 +835,62 @@ mod display_name_tests {
     }
 }
 
+/// The Apple configuration profile for this account.
+///
+/// Authenticated by the session cookie and nothing else. `notion-ical-sync`
+/// served the equivalent against a `mobileconfig_token` in the query string
+/// -- a long-lived bearer secret that hands out the CalDAV password, living
+/// in an address bar, in history and in any log that records a path. The
+/// portal already knows who is asking.
+///
+/// The password is read back from caldav-rs rather than kept here, same as
+/// `/me` does: one copy, and it cannot drift.
+pub async fn mobileconfig(Extension(state): Extension<ServerState>, jar: CookieJar) -> Response {
+    let Some(account_id) = account_of(&state, &jar).await else {
+        return Redirect::to("/signin").into_response();
+    };
+    let Ok(Some(account)) = state.db.account(account_id).await else {
+        return axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let Some(username) = account.caldav_username else {
+        // Signed in but never opened /me, so nothing has been provisioned.
+        return Redirect::to("/me").into_response();
+    };
+    let Ok(password) = state.caldav.password(&username).await else {
+        return axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let Some(body) = crate::mobileconfig::build(&state.caldav_public_url, &username, &password)
+    else {
+        tracing::error!(
+            url = %state.caldav_public_url,
+            "CALDAV_PUBLIC_URL is not a URL a profile can name"
+        );
+        return axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+
+    (
+        [
+            // The type is what makes iOS offer to install it rather than
+            // show it as text.
+            (
+                axum::http::header::CONTENT_TYPE,
+                "application/x-apple-aspen-config",
+            ),
+            (
+                axum::http::header::CONTENT_DISPOSITION,
+                "attachment; filename=\"notioncal.mobileconfig\"",
+            ),
+            // It carries a password. No cache, anywhere.
+            (
+                axum::http::header::CACHE_CONTROL,
+                "no-store, no-cache, must-revalidate, private",
+            ),
+        ],
+        body,
+    )
+        .into_response()
+}
+
 /// Start a checkout for the signed-in account.
 ///
 /// `custom_data.account_id` is how the webhook finds us again. Matching on

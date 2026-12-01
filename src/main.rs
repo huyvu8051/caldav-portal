@@ -110,6 +110,10 @@ async fn main() -> anyhow::Result<()> {
             axum::routing::post(caldav_portal::routes::paddle_webhook),
         )
         .route(
+            "/me/caldav.mobileconfig",
+            axum::routing::get(caldav_portal::routes::mobileconfig),
+        )
+        .route(
             "/billing/checkout",
             axum::routing::get(caldav_portal::routes::checkout),
         )

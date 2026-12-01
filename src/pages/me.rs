@@ -680,8 +680,13 @@ fn CredentialCard(
     view! {
         <Title text="Your account"/>
         <h1 class="text-title font-semibold mb-2">"Your CalDAV account"</h1>
+        // Was the only instruction here, when typing it in was the only way.
+        // There is a one-tap profile below now, so this reads as the fallback
+        // it has become -- two sets of instructions competing for the same
+        // job is how somebody ends up doing the hard one.
         <p class="text-body text-ink-48 mb-6">
-            "On iPhone: Settings → Calendar → Accounts → Add Account → Other → Add CalDAV Account."
+            "Use the profile below, or enter these by hand: on iPhone, Settings → "
+            "Calendar → Accounts → Add Account → Other → Add CalDAV Account."
         </p>
 
         <div class="rounded-lg bg-canvas border border-hairline divide-y divide-divider-soft">
@@ -705,6 +710,28 @@ fn CredentialCard(
             />
             <p class="mt-2 text-fine text-ink-48">
                 "Changing it signs out any device using the old one."
+            </p>
+
+            // One tap on an iPhone or a Mac: Safari downloads the profile
+            // and Settings offers to install it, with the account filled in.
+            // Nothing to retype, and nothing to mistype.
+            //
+            // `ServerLink`, so the router does not try to own a navigation
+            // that is really a download. Shown always: the profile is built
+            // from CALDAV_PUBLIC_URL, which the portal refuses to start
+            // without.
+            <ServerLink
+                href="/me/caldav.mobileconfig"
+                label="Set up on iPhone or Mac"
+                testid="mobileconfig"
+                button=true
+                class="w-full h-11 mt-4 inline-flex items-center justify-center
+                       rounded-full bg-canvas border border-hairline text-action
+                       text-body no-underline"
+            />
+            <p class="mt-2 text-fine text-ink-48">
+                "Downloads a profile. Open Settings to install it -- the account is "
+                "filled in for you."
             </p>
 
             // Opens the web calendar with the server and user name already in
