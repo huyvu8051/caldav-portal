@@ -63,9 +63,25 @@ In prod the old app sets the two plain ones inline in `deployment.yaml` and
 the two secrets via `notion-caldav-saas-app-secret` (SealedSecret). Same
 shape applies here.
 
-### Sandbox values (current)
+### Where the values live
 
-Live in `.local-dev.env`, which is gitignored. API key
+Locally, `.local-dev.env`, gitignored.
+
+In the cluster, `argocd/manifests/caldav-portal/` in the infra repo:
+`PRICE_ID` and `CLIENT_TOKEN` inline in `deployment.yaml`, the other two
+as SealedSecret entries on `caldav-portal-config`. Seal with
+`kubeseal --controller-namespace sealed-secrets --controller-name sealed-secrets`
+and **`printf '%s'`, not a here-string** -- `<<<` appends a newline and
+kubeseal seals it, which produces a secret that is silently one byte
+wrong.
+
+Production currently runs the **sandbox** keys: the point is to exercise
+the whole path without real money. The boot log says which, every time.
+
+Note `:latest` + `imagePullPolicy: Always` does not repull on an unchanged
+tag. After CI publishes, `kubectl rollout restart deployment/caldav-portal
+-n caldav-portal`. An ArgoCD sync that only changes env rolls the pods
+*before* the image is ready and they come up on the old one. API key
 `caldav-portal-sandbox` is scoped to **Transactions read+write only** —
 that is the entire server-side surface (`POST /transactions`). Adding
 "manage subscription" or a customer portal later needs Subscriptions and
@@ -77,11 +93,19 @@ Notification destination `ntfset_01m8pp3zdbb538sg793e46raz7`, 10 events
 (all `subscription.*` plus `transaction.completed`), usage Platform +
 Simulation.
 
-Its URL is the tailnet name, `https://macbook-pro.tail4e358c.ts.net/paddle/webhook`,
-which **Paddle cannot reach** — tailnet-only is the point. Real inbound
-delivery needs one of: `tailscale funnel` (opens the port to the public
-internet), or the portal deployed at `notion-caldav-portal.opendiy.vn`.
-Until then, test locally by POSTing a body signed with the real secret.
+URL `https://notion-caldav-portal.opendiy.vn/paddle/webhook`. It started as
+the tailnet name, which Paddle cannot reach by design; the portal is now
+deployed, so it points at the real host.
+
+Verified from Paddle's side with Events -> Simulations: a
+`subscription.created` simulation answered **200** in 1ms. That 200 is
+worth more than it looks — a wrong secret answers 401, so it proves the
+sealed `PADDLE_WEBHOOK_SECRET` in the cluster matches the destination's.
+The simulation payload carries a fabricated price, so `is_ours` dropped
+it, which is the correct outcome.
+
+To test locally instead, POST a body signed with the real secret; nothing
+needs to be exposed to the internet for that.
 
 Three gates in `routes::paddle_webhook`, in order:
 
@@ -121,7 +145,29 @@ it logs at debug and looked like nothing was wrong.
   whether Paddle emits `subscription.updated` for the transition to
   `past_due` is unverified. The portal does subscribe `subscription.past_due`
   directly, which the old app does not.
+- **No refund policy page.** Paddle approves a domain only if the site
+  links to or contains terms of service, a privacy notice, **and** a
+  refund policy. The portal has `/terms` and `/privacy`; it has no
+  `/refund`, and `/terms` does not mention refunds. Sandbox approved
+  `notion-caldav-portal.opendiy.vn` instantly anyway; live will not. What
+  the policy says is a business decision, so it is not written here.
 - No live product or price for the portal yet.
+- A real checkout has not been run. It needs a test card entered by hand
+  at `/billing/checkout` while signed in.
+
+## Approved domains
+
+Checkout can only launch from a domain Paddle has approved, and **each
+subdomain is approved separately** -- `opendiy.vn` being approved does
+nothing for `notion-caldav-portal.opendiy.vn`. Both are now approved in
+sandbox.
+
+Worth knowing what the failure looks like: `POST /transactions` with an
+unapproved `checkout.url` answers
+`transaction_checkout_url_domain_is_not_approved`. Drop the field and
+Paddle does not error -- it falls back to the account's default payment
+link, which here is **the old app's domain**, and the buyer lands on the
+wrong product's site.
 
 ## Multiple gateways
 
