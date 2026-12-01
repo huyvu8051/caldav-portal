@@ -471,23 +471,18 @@ fn SignedOut() -> impl IntoView {
         <p class="text-body text-ink-48 mb-6">
             "Sign in to get the CalDAV details for your phone."
         </p>
+        // "Log in / Sign up", matching the landing page: one button is the
+        // whole point, and a button labelled "Sign in" with nothing beside
+        // it leaves somebody without an account reading a page that offers
+        // them nothing. Keycloak's own screen carries the Register link.
         <ServerLink
             href="/signin"
-            label="Sign in"
+            label="Log in / Sign up"
             testid="signin"
             button=true
             class="w-full h-12 inline-flex items-center justify-center rounded-full
                    bg-action text-canvas text-body font-semibold no-underline"
         />
-        <p class="mt-4 text-caption text-ink-48">
-            "New here? "
-            <ServerLink
-                href="/signup"
-                label="Create an account"
-                testid="signup"
-                class="text-action no-underline"
-            />
-        </p>
     }
 }
 

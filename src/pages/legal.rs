@@ -106,20 +106,6 @@ pub fn Landing() -> impl IntoView {
                     class="w-full h-12 inline-flex items-center justify-center rounded-full
                            bg-action text-canvas text-body font-semibold no-underline"
                 />
-                // A link, not a second button. One primary action was a
-                // deliberate choice and still is; this is the shortcut for
-                // somebody who already knows they have no account, and it
-                // skips the step of signing in first to find "Register"
-                // on Keycloak's own screen.
-                <p class="mt-4 text-caption text-ink-48">
-                    "New here? "
-                    <ServerLink
-                        href="/signup"
-                        label="Create an account"
-                        testid="signup"
-                        class="text-action no-underline"
-                    />
-                </p>
             </Column>
         </section>
 
@@ -135,14 +121,17 @@ pub fn Landing() -> impl IntoView {
                         title="1. Connect Notion"
                         text="Securely connect your Notion workspace via OAuth."
                     />
-                    // Not "Pick a database". This service creates its own
-                    // database inside a page you choose, which is the whole
-                    // reason /connect exists to say so -- copying the
-                    // original sentence here would contradict that screen.
+                    // This described the page picker, which 3651a5c deleted:
+                    // Notion duplicates the calendar database during consent,
+                    // so by the time the browser comes back there is nothing
+                    // to choose and nothing to create. The step survived the
+                    // screen it described by four days -- a landing page
+                    // promising a screen that does not exist reads as a
+                    // broken flow, not as out-of-date copy.
                     <DarkStep
                         icon="description"
-                        title="2. Pick a page"
-                        text="Choose the page to put the calendar under. A database is created inside it."
+                        title="2. Approve the calendar"
+                        text="Notion creates the calendar database in your workspace as you approve the connection. There is nothing to pick."
                     />
                     <DarkStep
                         icon="event_available"
