@@ -28,8 +28,12 @@ use leptos_router::components::A;
 /// for the axum routes the router does not own (`/signin`), and here would
 /// force a full page load.
 ///
-/// From the old app's `page_shell.rs`, minus Refund Policy -- no payments,
-/// so it would be a 404 advertising nothing.
+/// From the old app's `page_shell.rs`. Refund Policy was left out while
+/// there were no payments; billing shipped, and Paddle will not approve a
+/// domain for checkout unless the site carries one, so it is back.
+///
+/// Five links now, and the column is capped at 430px -- see the note below
+/// on why the labels are one word each.
 #[component]
 pub fn Footer() -> impl IntoView {
     view! {
@@ -48,7 +52,10 @@ pub fn Footer() -> impl IntoView {
                 <div class="flex flex-col gap-4 text-caption
                             sm:flex-row sm:items-center sm:justify-between">
                     <span class="font-semibold text-ink">"NotionCal"</span>
-                    <nav class="flex gap-5">
+                    // flex-wrap, because the fifth link is what puts this
+                    // over: the row needs 283px + 40px padding = 323px, and
+                    // the narrowest phones are 320. Four links needed 278.
+                    <nav class="flex flex-wrap gap-x-5 gap-y-2">
                         <A href="/" attr:class="text-action no-underline whitespace-nowrap">
                             "Home"
                         </A>
@@ -60,6 +67,9 @@ pub fn Footer() -> impl IntoView {
                         </A>
                         <A href="/terms" attr:class="text-action no-underline whitespace-nowrap">
                             "Terms"
+                        </A>
+                        <A href="/refund" attr:class="text-action no-underline whitespace-nowrap">
+                            "Refund"
                         </A>
                     </nav>
                 </div>

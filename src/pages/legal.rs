@@ -13,8 +13,13 @@
 //!   details never reach this service.
 //!
 //! What carries across is the structure and the parts that are still true.
-//! Both pages state how payment and credentials are handled, so a change to
-//! either must change this file in the same commit.
+//! All three pages state how payment and credentials are handled, so a
+//! change to either must change this file in the same commit.
+//!
+//! The refund window, the trial length and the quota are stated here as
+//! numbers. They are `billing.rs`'s `TRIAL_MONTHS` and `FREE_EVENT_QUOTA`
+//! and the Paddle price; changing one without the other publishes a promise
+//! the code does not keep.
 
 use crate::ui::{Column, ServerLink};
 use leptos::prelude::*;
@@ -336,14 +341,26 @@ pub fn Terms() -> impl IntoView {
                  response time."
             </p>
 
-            <Heading text="Price"/>
-            // The original reads "Price and billing" and describes a $1/year
-            // subscription through Paddle, with a link to a Refund Policy.
-            // None of that exists here, and a terms page describing a charge
-            // that cannot occur is worse than one that says so plainly.
+            <Heading text="Price and billing"/>
+            // This said "the Service is free, there is no subscription, no
+            // card, and nothing to cancel" until billing shipped. The
+            // numbers below are billing.rs's TRIAL_MONTHS and
+            // FREE_EVENT_QUOTA; they must move together.
             <p>
-                "The Service is free. There is no subscription, no card, and nothing to
-                 cancel."
+                "The first 6 months are free. After that the Service stays usable at no
+                 charge for up to 200 synced events; past that a subscription is required to
+                 keep syncing."
+            </p>
+            <p class="text-ink-48">
+                "Payment is handled by Paddle, which is the seller of record — it charges the
+                 card, issues the invoice and remits any applicable tax. Card details never
+                 reach this service. Cancel at any time; access continues to the end of the
+                 period already paid for."
+            </p>
+            <p class="text-ink-48">
+                "See the "
+                <A href="/refund" attr:class="text-action">"Refund Policy"</A>
+                " for when a payment can be returned."
             </p>
 
             <Heading text="Your responsibilities"/>
@@ -384,6 +401,74 @@ pub fn Terms() -> impl IntoView {
 
             <Heading text="Governing law"/>
             <p class="text-ink-48">"These terms are governed by the laws of Vietnam."</p>
+
+            <Heading text="Contact"/>
+            <p class="text-ink-48">"huyvu8051@gmail.com"</p>
+        </Prose>
+    }
+}
+
+/// Refund policy.
+///
+/// Exists because Paddle will not approve a domain for checkout unless the
+/// site carries terms, a privacy notice **and** a refund policy -- and
+/// because "what happens if I want my money back" is a question a buyer
+/// should not have to email to find out.
+///
+/// 14 days is the window Paddle's own buyer terms lead people to expect for
+/// a digital subscription, so a shorter one here would surprise them. It is
+/// a business decision, not a technical constraint: change the number here
+/// and in the sentence below together.
+#[component]
+pub fn Refund() -> impl IntoView {
+    view! {
+        <Prose title="Refund Policy">
+            <Muted>"Last updated: 2026-12-01"</Muted>
+            <p>
+                "Paddle is the seller of record for every payment, so refunds are issued by
+                 Paddle and returned to the card or account that was charged."
+            </p>
+
+            <Heading text="The first 14 days"/>
+            <p>
+                "If you ask within 14 days of a charge, that charge is refunded in full, for
+                 any reason or none. You do not have to explain why."
+            </p>
+            <p class="text-ink-48">
+                "Because the Service is free for the first 6 months and then free below 200
+                 synced events, there is a long way to find out whether it works for you
+                 before any money changes hands. The 14 days are on top of that, not instead
+                 of it."
+            </p>
+
+            <Heading text="After 14 days"/>
+            <p class="text-ink-48">
+                "A renewal is refundable within 14 days of that renewal on the same terms. "
+                "Outside that window a payment is not refunded by default — but if the
+                 Service was broken, unavailable for a sustained period, or did something
+                 other than what these pages say it does, write in and say so. That is a
+                 refund, not a favour."
+            </p>
+
+            <Heading text="Cancelling"/>
+            <p class="text-ink-48">
+                "Cancelling stops the next charge; it does not refund the current period on
+                 its own. Access continues until the end of the period you have already paid
+                 for. If you want both — cancel and a refund — ask, within the window above."
+            </p>
+
+            <Heading text="How to ask"/>
+            <p class="text-ink-48">
+                "Email the address below, from the address on the account or quoting the
+                 Paddle receipt. Refunds are processed through Paddle; how long the money
+                 takes to appear is up to your bank, usually a few working days."
+            </p>
+
+            <Heading text="What this does not cover"/>
+            <p class="text-ink-48">
+                "Notion is a separate service with its own billing, and nothing here refunds
+                 anything you pay Notion."
+            </p>
 
             <Heading text="Contact"/>
             <p class="text-ink-48">"huyvu8051@gmail.com"</p>
