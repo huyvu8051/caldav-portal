@@ -449,3 +449,163 @@ async fn a_reconnect_flow_is_remembered_as_one() {
         "the callback has to know which button was pressed"
     );
 }
+
+/// The invariant 0010 adds: a link names a Notion database, or it is not a
+/// link.
+///
+/// Its own schema. These tests add and drop a table-level constraint, and
+/// the rest of this file shares one database -- isolation here is not
+/// tidiness, it is the difference between a real failure and a race.
+mod a_link_has_a_database {
+    use caldav_portal::db::Db;
+
+    /// A schema of its own, migrated, dropped when the test ends.
+    async fn scoped() -> (Db, sqlx::PgPool, String) {
+        let url = std::env::var("PORTAL_TEST_DATABASE_URL").unwrap_or_else(|_| {
+            "postgres://postgres:bench@127.0.0.1:55432/caldav_portal_test".into()
+        });
+        let schema = format!("t{}", caldav_portal::oidc::random_token());
+        let admin = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&url)
+            .await
+            .expect("Postgres must be running");
+        sqlx::raw_sql(&format!("CREATE SCHEMA {schema}"))
+            .execute(&admin)
+            .await
+            .unwrap();
+        admin.close().await;
+
+        let sep = if url.contains('?') { '&' } else { '?' };
+        let scoped = format!("{url}{sep}options=-c%20search_path%3D{schema}");
+        let db = Db::connect(&scoped).await.unwrap();
+        db.migrate().await.unwrap();
+        let raw = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&scoped)
+            .await
+            .unwrap();
+        (db, raw, schema)
+    }
+
+    async fn validated(raw: &sqlx::PgPool) -> bool {
+        use sqlx::Row;
+        sqlx::query(
+            "SELECT convalidated FROM pg_constraint
+             WHERE conname = 'calendar_link_has_database'
+               AND conrelid = 'calendar_link'::regclass",
+        )
+        .fetch_one(raw)
+        .await
+        .unwrap()
+        .get("convalidated")
+    }
+
+    /// Simulates the real history: rows written before the constraint
+    /// existed. It has to be dropped first, because NOT VALID still refuses
+    /// new rows -- which is the point of it, and also why a legacy row
+    /// cannot simply be inserted.
+    async fn plant_a_legacy_row(raw: &sqlx::PgPool) {
+        sqlx::raw_sql(
+            "ALTER TABLE calendar_link DROP CONSTRAINT IF EXISTS calendar_link_has_database;
+             INSERT INTO account (keycloak_sub, email) VALUES ('legacy-sub', 'legacy@example.com');
+             INSERT INTO notion_connection (account_id, access_token, workspace_id, workspace_name)
+               SELECT id, 'tok', 'ws-1', 'ws' FROM account WHERE keycloak_sub = 'legacy-sub';
+             INSERT INTO calendar_link
+               (account_id, notion_connection_id, notion_database_id, display_name,
+                caldav_calendar_uri, notion_parent_page)
+             SELECT a.id, c.id, NULL, 'Legacy', '/calendars/legacy/notion-aaaaaaaaaaaa/', 'page-1'
+             FROM account a JOIN notion_connection c ON c.account_id = a.id
+             WHERE a.keycloak_sub = 'legacy-sub';",
+        )
+        .execute(raw)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_new_link_without_a_database_is_refused() {
+        let (_db, raw, schema) = scoped().await;
+        let err = sqlx::raw_sql(
+            "INSERT INTO account (keycloak_sub, email) VALUES ('s', 'e@example.com');
+             INSERT INTO notion_connection (account_id, access_token, workspace_id, workspace_name)
+               SELECT id, 'tok', 'ws-1', 'ws' FROM account WHERE keycloak_sub = 's';
+             INSERT INTO calendar_link
+               (account_id, notion_connection_id, notion_database_id, display_name,
+                caldav_calendar_uri)
+             SELECT a.id, c.id, NULL, 'No database', '/calendars/x/y/'
+             FROM account a JOIN notion_connection c ON c.account_id = a.id
+             WHERE a.keycloak_sub = 's';",
+        )
+        .execute(&raw)
+        .await;
+        assert!(err.is_err(), "a link with no database id was accepted");
+        drop_schema(&schema).await;
+    }
+
+    #[tokio::test]
+    async fn a_legacy_row_does_not_stop_the_migration() {
+        // The one that matters for production right now: migrate() runs at
+        // startup on every replica, so a migration that refuses while a
+        // stale row exists is not a failed migration, it is a crash loop.
+        let (db, raw, schema) = scoped().await;
+        plant_a_legacy_row(&raw).await;
+
+        db.migrate()
+            .await
+            .expect("a legacy row must not fail migrate");
+        assert!(
+            !validated(&raw).await,
+            "the constraint claims to be validated while a NULL row exists"
+        );
+
+        // And it still refuses anything new, which is what NOT VALID buys:
+        // the legacy row is tolerated, another one is not.
+        let again = sqlx::raw_sql(
+            "INSERT INTO calendar_link
+               (account_id, notion_connection_id, notion_database_id, display_name,
+                caldav_calendar_uri)
+             SELECT a.id, c.id, NULL, 'Another', '/calendars/legacy/second/'
+             FROM account a JOIN notion_connection c ON c.account_id = a.id
+             WHERE a.keycloak_sub = 'legacy-sub';",
+        )
+        .execute(&raw)
+        .await;
+        assert!(again.is_err(), "NOT VALID let a second NULL row in");
+        drop_schema(&schema).await;
+    }
+
+    #[tokio::test]
+    async fn it_validates_itself_once_the_legacy_row_is_gone() {
+        let (db, raw, schema) = scoped().await;
+        plant_a_legacy_row(&raw).await;
+        db.migrate().await.unwrap();
+        assert!(!validated(&raw).await);
+
+        sqlx::raw_sql("DELETE FROM calendar_link WHERE notion_database_id IS NULL")
+            .execute(&raw)
+            .await
+            .unwrap();
+        db.migrate().await.unwrap();
+        assert!(
+            validated(&raw).await,
+            "the constraint stayed NOT VALID after the last NULL row went"
+        );
+        drop_schema(&schema).await;
+    }
+
+    async fn drop_schema(schema: &str) {
+        let url = std::env::var("PORTAL_TEST_DATABASE_URL").unwrap_or_else(|_| {
+            "postgres://postgres:bench@127.0.0.1:55432/caldav_portal_test".into()
+        });
+        if let Ok(pool) = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&url)
+            .await
+        {
+            let _ = sqlx::raw_sql(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
+                .execute(&pool)
+                .await;
+        }
+    }
+}

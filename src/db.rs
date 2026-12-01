@@ -85,6 +85,8 @@ impl Db {
             include_str!("../migrations/0008_password_lives_in_caldav.sql"),
             "\n",
             include_str!("../migrations/0009_billing.sql"),
+            "\n",
+            include_str!("../migrations/0010_a_link_has_a_database.sql"),
         ))
         .execute(&mut *tx)
         .await?;

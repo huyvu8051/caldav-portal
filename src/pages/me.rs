@@ -272,6 +272,77 @@ pub async fn rotate_password() -> Result<Credentials, ServerFnError> {
     })
 }
 
+/// Disconnect one linked database: the calendar goes, then the row.
+///
+/// That order is the whole of it. The row is the only record of which
+/// collection belongs to this link, so dropping it first and failing on the
+/// DELETE would leave a calendar nothing can name, let alone remove --
+/// exactly the orphan this exists to prevent. Failing the other way round
+/// costs a retry and nothing else: `delete_calendar` treats 404 as success,
+/// so the second attempt gets past the step that already happened.
+///
+/// The Notion database is untouched. Unlinking means "stop syncing this",
+/// not "delete my data", and a button that quietly did the second would be
+/// unforgivable.
+#[server]
+pub async fn unlink(link_id: i64) -> Result<Credentials, ServerFnError> {
+    let Some((server, account_id)) = session().await? else {
+        return Err(ServerFnError::new("not signed in"));
+    };
+    let account = server
+        .db
+        .account(account_id)
+        .await
+        .map_err(|e| ServerFnError::new(e.to_string()))?
+        .ok_or_else(|| ServerFnError::new("session points at no account"))?;
+
+    // Scoped by account, so a guessed id belonging to somebody else finds
+    // nothing rather than deleting their calendar.
+    let link = server
+        .db
+        .links(account_id)
+        .await
+        .map_err(|e| ServerFnError::new(e.to_string()))?
+        .into_iter()
+        .find(|l| l.id == link_id)
+        .ok_or_else(|| ServerFnError::new("no such link"))?;
+
+    let username = account
+        .caldav_username
+        .clone()
+        .ok_or_else(|| ServerFnError::new("no CalDAV credential"))?;
+    let password = server
+        .caldav
+        .password(&username)
+        .await
+        .map_err(|e| ServerFnError::new(format!("could not read the credential: {e}")))?;
+
+    crate::caldav_client::CaldavClient::new(&server.caldav_public_url)
+        .delete_calendar(&username, &password, &link.calendar_uri)
+        .await
+        .map_err(|e| ServerFnError::new(format!("could not remove the calendar: {e}")))?;
+
+    server
+        .db
+        .release_link(link_id)
+        .await
+        .map_err(|e| ServerFnError::new(e.to_string()))?;
+
+    let level = crate::billing::access_for(&server, &account)
+        .await
+        .map_err(ServerFnError::new)?;
+    Ok(Credentials {
+        email: account.email,
+        server: server.caldav_public_url.clone(),
+        username,
+        password,
+        notion_broken: notion_broken(&server, account_id).await?,
+        links: links(&server, account_id).await?,
+        plan: plan_line(&level),
+        plan_over: !level.has_room(),
+    })
+}
+
 /// The session cookie, resolved to an account. `None` means signed out, which
 /// is a state to render rather than an error.
 #[cfg(feature = "ssr")]
@@ -345,6 +416,11 @@ pub fn Me() -> impl IntoView {
     let credentials = Resource::new(|| (), |_| my_credentials());
     let rotate = Action::new(|(): &()| async { rotate_password().await });
     let rotated = rotate.value();
+    let disconnect = Action::new(|id: &i64| {
+        let id = *id;
+        async move { unlink(id).await }
+    });
+    let disconnected = disconnect.value();
 
     view! {
       <Column class="py-8">
@@ -361,10 +437,25 @@ pub fn Me() -> impl IntoView {
                     Err(e) => view! { <ErrorBox message=e.to_string()/> }.into_any(),
                     Ok(None) => view! { <SignedOut/> }.into_any(),
                     Ok(Some(c)) => {
+                        // Both actions answer with a whole Credentials, so
+                        // the card shows whichever ran last rather than
+                        // whichever is listed first here. Taking `rotated`
+                        // unconditionally would make an unlink appear to do
+                        // nothing for anyone who had rotated earlier in the
+                        // same visit -- the list would keep the row until a
+                        // reload.
                         let shown = Signal::derive(move || {
-                            rotated.get().and_then(|r| r.ok()).unwrap_or_else(|| c.clone())
+                            let latest = if disconnect.version().get() > rotate.version().get() {
+                                disconnected.get()
+                            } else {
+                                rotated.get()
+                            };
+                            latest.and_then(|r| r.ok()).unwrap_or_else(|| c.clone())
                         });
-                        view! { <CredentialCard credentials=shown rotate=rotate/> }.into_any()
+                        view! {
+                            <CredentialCard credentials=shown rotate=rotate disconnect=disconnect/>
+                        }
+                        .into_any()
                     }
                 }
             })}
@@ -420,6 +511,7 @@ fn ErrorBox(message: String) -> impl IntoView {
 fn CredentialCard(
     #[prop(into)] credentials: Signal<Credentials>,
     rotate: Action<(), Result<Credentials, ServerFnError>>,
+    disconnect: Action<i64, Result<Credentials, ServerFnError>>,
 ) -> impl IntoView {
     view! {
         <Title text="Your account"/>
@@ -502,6 +594,7 @@ fn CredentialCard(
 
         <h2 class="text-tagline font-semibold mt-10 mb-2">"Calendars"</h2>
         <LinkList
+            disconnect=disconnect
             links=Signal::derive(move || credentials.get().links)
             base=Signal::derive(move || credentials.get().server)
             // Unused distinction now: connecting *is* adding. Kept as a
@@ -525,6 +618,7 @@ fn CredentialCard(
 
 #[component]
 fn LinkList(
+    disconnect: Action<i64, Result<Credentials, ServerFnError>>,
     #[prop(into)] links: Signal<Vec<CalendarLink>>,
     /// The CalDAV origin, so each row can show a URL rather than a path. A
     /// path is not something anyone can paste into a calendar client.
@@ -561,6 +655,7 @@ fn LinkList(
                         });
                         let notion = l.notion_url.clone();
                         let has_notion = !notion.is_empty();
+                        let id = l.id;
                         view! {
                             <div>
                                 <CopyRow label=l.name.clone() value=url testid="link-url"/>
@@ -583,6 +678,26 @@ fn LinkList(
                                         "Open in Notion"
                                     </a>
                                 </Show>
+                                // Disconnect. Deliberately quiet -- `text-ink-48`
+                                // rather than a destructive red -- because the
+                                // destructive reading is the wrong one: the
+                                // Notion database stays, and only the calendar
+                                // and this row go.
+                                <button
+                                    type="button"
+                                    data-testid="unlink"
+                                    disabled=move || disconnect.pending().get()
+                                    on:click=move |_| {
+                                        disconnect.dispatch(id);
+                                    }
+                                    class="px-4 pb-3 -mt-1 inline-flex items-center gap-1
+                                           text-caption text-ink-48 bg-transparent border-0
+                                           h-11 cursor-pointer disabled:opacity-50"
+                                >
+                                    <span class="material-symbols-outlined text-[16px]"
+                                          aria-hidden="true">"link_off"</span>
+                                    "Disconnect"
+                                </button>
                             </div>
                         }
                     }

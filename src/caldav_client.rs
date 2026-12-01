@@ -89,6 +89,42 @@ impl CaldavClient {
             }
         }
     }
+
+    /// Remove a collection and everything in it (RFC 4918 9.6).
+    ///
+    /// The other half of `make_calendar`. Without it an unlink could drop
+    /// the portal's row and leave the calendar on the server, where every
+    /// client still shows it and nothing syncs it -- a calendar with no
+    /// Notion database behind it, which is the state unlinking exists to
+    /// avoid.
+    ///
+    /// 404 is success. The portal's row is what the caller is really
+    /// removing, and a collection that is already gone is the outcome
+    /// wanted; failing here would leave the row behind and make a retry
+    /// impossible.
+    pub async fn delete_calendar(
+        &self,
+        username: &str,
+        password: &str,
+        collection: &str,
+    ) -> Result<(), Error> {
+        let res = self
+            .http
+            .delete(format!("{}{}", self.base, collection))
+            .basic_auth(username, Some(password))
+            .send()
+            .await
+            .map_err(|e| Error::Other(e.to_string()))?;
+
+        match res.status().as_u16() {
+            204 | 404 => Ok(()),
+            401 => Err(Error::Unauthorized),
+            s => {
+                let body = res.text().await.unwrap_or_default();
+                Err(Error::Other(format!("DELETE: HTTP {s}: {body}")))
+            }
+        }
+    }
 }
 
 /// XML-escaping for the display name. A user's page is called whatever they
