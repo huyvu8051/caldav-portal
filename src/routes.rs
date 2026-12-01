@@ -379,16 +379,7 @@ async fn link_duplicated(
         Err(e) => return Err(e.to_string()),
     };
 
-    let slug = format!(
-        "notion-{}",
-        database_id
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric())
-            .take(12)
-            .collect::<String>()
-            .to_lowercase()
-    );
-    let collection = format!("/calendars/{username}/{slug}/");
+    let collection = format!("/calendars/{username}/{}/", collection_slug(database_id));
 
     // Every duplication of one template inherits that template's title, so
     // connecting twice produced two calendars both called "notion-bridge
@@ -690,6 +681,75 @@ async fn apply(state: &ServerState, customer: &str, status: &str, event: &str) {
         Ok(0) => tracing::debug!(event, "paddle webhook: customer not ours"),
         Ok(n) => tracing::info!(event, status, rows = n, "paddle webhook applied"),
         Err(e) => tracing::error!(error = %e, event, "paddle webhook: write failed"),
+    }
+}
+
+/// The collection name for a Notion database: the whole id, not a prefix.
+///
+/// This took the first twelve alphanumeric characters, which on a UUID is
+/// `XXXXXXXX-XXXX` -- and ids minted in one Notion workspace share far more
+/// than that. Three databases duplicated from one template came back as
+/// `4296a94a-90a6-8180...`, `4296a94a-90a6-81d3...` and a third alike, and
+/// all of them collapsed to `notion-4296a94a90a6`. `caldav_calendar_uri` is
+/// UNIQUE, so the second and third inserts collided; `claim_link` swallowed
+/// the violation and the callback reported success. One calendar, three
+/// confirmations.
+///
+/// Nobody types this. It is copied out of `/me` into a calendar client, and
+/// the extra twenty characters cost nothing there.
+fn collection_slug(database_id: &str) -> String {
+    format!(
+        "notion-{}",
+        database_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect::<String>()
+            .to_lowercase()
+    )
+}
+
+#[cfg(test)]
+mod collection_slug_tests {
+    use super::collection_slug;
+
+    #[test]
+    fn ids_that_share_a_long_prefix_still_differ() {
+        // The three from the incident, verbatim. A twelve-character slug
+        // makes these one name.
+        let ids = [
+            "4296a94a-90a6-8180-a7c7-e368c29e6110",
+            "4296a94a-90a6-81d3-9a54-f39492bfbf94",
+            "4256a94a-90a6-8152-b901-c8dcee8b356f",
+        ];
+        let slugs: std::collections::HashSet<String> =
+            ids.iter().map(|id| collection_slug(id)).collect();
+        assert_eq!(slugs.len(), 3, "two Notion databases share one collection");
+    }
+
+    #[test]
+    fn it_is_the_whole_id_with_the_dashes_out() {
+        assert_eq!(
+            collection_slug("4296a94a-90a6-8180-a7c7-e368c29e6110"),
+            "notion-4296a94a90a68180a7c7e368c29e6110"
+        );
+    }
+
+    #[test]
+    fn nothing_that_could_change_the_path_survives() {
+        // A slug becomes a path segment. A slash or a percent in it would
+        // name a resource somewhere else entirely -- caldav-rs refuses
+        // exactly those in a username for the same reason.
+        // "2f" survives because 2 and f are alphanumeric -- the escape is
+        // flattened, not decoded, which is the behaviour wanted: nothing is
+        // left that a path parser could act on.
+        let slug = collection_slug("../%2f db/id");
+        assert_eq!(slug, "notion-2fdbid");
+        assert!(!slug.contains('/') && !slug.contains('%') && !slug.contains('.'));
+    }
+
+    #[test]
+    fn case_does_not_make_two_names() {
+        assert_eq!(collection_slug("ABCD-1234"), collection_slug("abcd-1234"));
     }
 }
 

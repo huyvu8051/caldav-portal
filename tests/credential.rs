@@ -609,3 +609,77 @@ mod a_link_has_a_database {
         }
     }
 }
+
+/// A collision that is not a replay must not be absorbed.
+#[tokio::test]
+async fn two_databases_landing_on_one_uri_is_an_error_not_a_shrug() {
+    // What this stands for: three Notion databases duplicated from one
+    // template came back with ids sharing their first thirteen characters,
+    // the slug truncated to twelve, and all three produced the same
+    // collection URI. `ON CONFLICT DO NOTHING` with no target swallowed the
+    // second and third inserts, `claim_link` answered None, and the caller
+    // read None as "already linked" and told the user the calendar had been
+    // created. Three connects, one calendar, three confirmations.
+    //
+    // The slug now carries the whole id so the collision is gone, but the
+    // swallowing is the part that made it silent, and it would have hidden
+    // the next cause just as well.
+    let db = db().await;
+    let id = db.upsert_account(&sub(), "a@example.com").await.unwrap();
+    let conn = db
+        .put_notion_connection(id, "tok", &username(), "W", "b")
+        .await
+        .unwrap();
+    let uri = format!("/calendars/u1/{}/", username());
+
+    db.claim_link(id, conn, &format!("db-{}", sub()), "Work", &uri)
+        .await
+        .unwrap()
+        .expect("the first claim wins");
+
+    // A *different* database, same URI.
+    let second = db
+        .claim_link(id, conn, &format!("db-{}", sub()), "Work", &uri)
+        .await;
+    assert!(
+        second.is_err(),
+        "a second database on the same URI came back as success: {second:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_same_database_twice_is_still_absorbed() {
+    // The behaviour the named conflict target must keep: a refresh or a
+    // double-tap on the callback replays it, and that has to find the link
+    // already there rather than erroring at the user.
+    let db = db().await;
+    let id = db.upsert_account(&sub(), "a@example.com").await.unwrap();
+    let conn = db
+        .put_notion_connection(id, "tok", &username(), "W", "b")
+        .await
+        .unwrap();
+    let database = format!("db-{}", sub());
+
+    db.claim_link(
+        id,
+        conn,
+        &database,
+        "Work",
+        &format!("/calendars/u1/{}/", username()),
+    )
+    .await
+    .unwrap()
+    .expect("the first claim wins");
+
+    let replay = db
+        .claim_link(
+            id,
+            conn,
+            &database,
+            "Work",
+            &format!("/calendars/u1/{}/", username()),
+        )
+        .await
+        .expect("a replay must not be an error");
+    assert!(replay.is_none(), "a replay must report the link as taken");
+}

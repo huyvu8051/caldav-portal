@@ -269,10 +269,18 @@ impl Db {
     /// "already linked" a value rather than an error to parse.
     /// Reserves a link for a database Notion duplicated.
     ///
-    /// `ON CONFLICT DO NOTHING` against the unique index on
-    /// `(account_id, notion_database_id)`, so a replayed callback -- a
-    /// refresh, a double-tap -- finds the link already there instead of
-    /// making a second calendar for the same database.
+    /// `ON CONFLICT (account_id, notion_database_id) DO NOTHING`, so a
+    /// replayed callback -- a refresh, a double-tap -- finds the link
+    /// already there instead of making a second calendar for the same
+    /// database.
+    ///
+    /// The target is named, and that is the whole point of this comment.
+    /// Bare `ON CONFLICT DO NOTHING` swallows *every* unique violation, so
+    /// when two different databases produced the same collection URI the
+    /// insert was absorbed, `None` came back, and the caller read it as
+    /// "already linked" and told the user the calendar had been created.
+    /// Three connects, one calendar, three confirmations. Any conflict that
+    /// is not a replay is now an error, which the callback reports.
     pub async fn claim_link(
         &self,
         account_id: i64,
@@ -286,7 +294,7 @@ impl Db {
                (account_id, notion_connection_id, notion_database_id, display_name,
                 caldav_calendar_uri)
              VALUES ($1, $2, $3, $4, $5)
-             ON CONFLICT DO NOTHING
+             ON CONFLICT (account_id, notion_database_id) DO NOTHING
              RETURNING id",
         )
         .bind(account_id)
