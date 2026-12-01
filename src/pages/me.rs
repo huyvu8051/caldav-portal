@@ -216,6 +216,12 @@ pub async fn my_credentials() -> Result<Option<Credentials>, ServerFnError> {
 /// own -- the same reason `billing::access` does. The first version of this
 /// took `&ServerState`, which left its tests re-implementing the body and
 /// passing against a copy of the code rather than the code.
+///
+/// Server-side only: `notion_oauth` is gated behind `ssr`, so borrowing its
+/// encoder gates this too. Dropping the attribute still compiles under
+/// `--features ssr` and breaks only the wasm build -- which is exactly how
+/// it reached CI.
+#[cfg(feature = "ssr")]
 fn webcaldav_link(base: Option<&str>, caldav_public_url: &str, username: &str) -> String {
     use crate::notion_oauth::urlencode;
     match base {
@@ -228,7 +234,7 @@ fn webcaldav_link(base: Option<&str>, caldav_public_url: &str, username: &str) -
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "ssr"))]
 mod webcaldav_link_tests {
     use super::webcaldav_link;
 
