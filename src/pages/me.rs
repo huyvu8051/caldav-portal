@@ -745,7 +745,15 @@ fn CredentialCard(
             <Show when=move || !credentials.get().webcaldav_url.is_empty()>
                 <a
                     href=move || credentials.get().webcaldav_url
-                    rel="external noopener"
+                    // New tab: the portal page is where the password is, and
+                    // the next thing somebody does over there is paste it.
+                    // Replacing this tab means going Back to fetch it.
+                    //
+                    // `noopener` is not decoration with `_blank`: without it
+                    // the opened page gets a handle to this one. `noreferrer`
+                    // matches the Notion link beside it.
+                    target="_blank"
+                    rel="external noopener noreferrer"
                     data-testid="open-webcaldav"
                     class="w-full h-11 mt-4 inline-flex items-center justify-center gap-1
                            rounded-full bg-canvas border border-hairline text-action
