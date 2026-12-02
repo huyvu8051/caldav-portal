@@ -244,6 +244,7 @@ pub fn App() -> impl IntoView {
                     <Route path=StaticSegment("terms") view=pages::legal::Terms/>
                     <Route path=StaticSegment("refund") view=pages::legal::Refund/>
                     <Route path=StaticSegment("guide") view=pages::guide::Guide/>
+                    <Route path=StaticSegment("sync") view=pages::sync::SyncLog/>
                     <Route path=StaticSegment("me") view=pages::me::Me/>
                 </Routes>
             </main>

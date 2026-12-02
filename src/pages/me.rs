@@ -835,7 +835,15 @@ fn CredentialCard(
             </div>
         </Show>
 
-        <h2 class="text-tagline font-semibold mt-10 mb-2">"Calendars"</h2>
+        <div class="flex items-baseline justify-between mt-10 mb-2">
+            <h2 class="text-tagline font-semibold">"Calendars"</h2>
+            // Next to the calendars, not in the footer: it is about these,
+            // and somebody looking for it has just looked at one of them.
+            <A href="/sync" attr:data-testid="sync-log"
+               attr:class="text-caption text-action no-underline">
+                "Sync activity"
+            </A>
+        </div>
         // A failed disconnect used to show nothing at all: `shown` keeps the
         // last good Credentials and drops the Err, so the row stayed put and
         // the button read as dead. The calendar server answering 405 looked

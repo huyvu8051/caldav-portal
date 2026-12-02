@@ -16,6 +16,18 @@ pub struct Db {
     pool: PgPool,
 }
 
+/// One line of the sync log, as the portal reads it.
+#[derive(Debug, Clone)]
+pub struct SyncEvent {
+    pub at: chrono::DateTime<chrono::Utc>,
+    pub direction: String,
+    pub action: String,
+    pub summary: Option<String>,
+    pub detail: Option<String>,
+    /// The calendar's name, so one timeline can carry several of them.
+    pub calendar: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CalendarLink {
     pub id: i64,
@@ -95,6 +107,8 @@ impl Db {
             include_str!("../migrations/0009_billing.sql"),
             "\n",
             include_str!("../migrations/0010_a_link_has_a_database.sql"),
+            "\n",
+            include_str!("../migrations/0011_sync_event.sql"),
         ))
         .execute(&mut *tx)
         .await?;
@@ -323,6 +337,43 @@ impl Db {
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+
+    /// Recent sync activity across every calendar this account has linked,
+    /// newest first.
+    ///
+    /// One timeline rather than one per calendar, because the question is
+    /// "did my edit arrive", and somebody asking it has just edited one
+    /// thing and does not want to pick which list to look in first.
+    ///
+    /// Joined through `calendar_link` rather than filtered on the URI alone:
+    /// a collection URI appears on anybody's `/me` and is not a secret, so
+    /// it is not an authorisation.
+    pub async fn sync_events(&self, account_id: i64, limit: i64) -> Result<Vec<SyncEvent>> {
+        let rows = sqlx::query(
+            "SELECT e.at, e.direction, e.action, e.summary, e.detail,
+                    l.display_name
+               FROM sync_event e
+               JOIN calendar_link l ON l.caldav_calendar_uri = e.calendar_uri
+              WHERE l.account_id = $1
+              ORDER BY e.at DESC, e.id DESC
+              LIMIT $2",
+        )
+        .bind(account_id)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| SyncEvent {
+                at: r.get("at"),
+                direction: r.get("direction"),
+                action: r.get("action"),
+                summary: r.get("summary"),
+                detail: r.get("detail"),
+                calendar: r.get("display_name"),
+            })
+            .collect())
     }
 
     pub async fn links(&self, account_id: i64) -> Result<Vec<CalendarLink>> {
