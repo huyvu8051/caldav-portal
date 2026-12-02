@@ -30,6 +30,8 @@ pub mod pages;
 pub mod routes;
 #[cfg(feature = "ssr")]
 pub mod state;
+#[cfg(feature = "ssr")]
+pub mod telemetry;
 pub mod ui;
 
 use leptos::prelude::*;

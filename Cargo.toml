@@ -41,6 +41,14 @@ axum = { version = "0.8", optional = true }
 tower-http = { version = "0.6", features = ["fs", "trace"], optional = true }
 tracing = { version = "0.1", optional = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }
+# Same versions and the same async-runtime processors as caldav-rs and
+# notion-bridge. Two services inventing two conventions for one Alloy
+# collector is how a dashboard ends up needing two queries for one question.
+opentelemetry = { version = "0.33", optional = true }
+opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace", "logs", "metrics", "internal-logs", "rt-tokio", "experimental_trace_batch_span_processor_with_async_runtime", "experimental_logs_batch_log_processor_with_async_runtime", "experimental_metrics_periodicreader_with_async_runtime"], optional = true }
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["http-proto", "reqwest-client", "reqwest-rustls", "trace", "logs", "metrics", "internal-logs"], optional = true }
+opentelemetry-appender-tracing = { version = "0.33", optional = true }
+tracing-opentelemetry = { version = "0.34", optional = true }
 leptos_axum = { version = "0.8", optional = true }
 any_spawner = { version = "0.3", optional = true }
 
@@ -73,6 +81,11 @@ ssr = [
     "dep:tower-http",
     "dep:tracing",
     "dep:tracing-subscriber",
+    "dep:opentelemetry",
+    "dep:opentelemetry_sdk",
+    "dep:opentelemetry-otlp",
+    "dep:opentelemetry-appender-tracing",
+    "dep:tracing-opentelemetry",
     "dep:leptos_axum",
     "dep:any_spawner",
     "dep:sqlx",

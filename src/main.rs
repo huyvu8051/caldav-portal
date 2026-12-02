@@ -6,15 +6,11 @@ async fn main() -> anyhow::Result<()> {
     use axum::Router;
     use leptos_axum::{generate_route_list, LeptosRoutes};
     use std::env;
-    use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
-    tracing_subscriber::registry()
-        .with(
-            tracing_subscriber::EnvFilter::from_default_env()
-                .add_directive(tracing::Level::INFO.into()),
-        )
-        .with(tracing_subscriber::fmt::layer())
-        .init();
+    // Bound, not dropped: this guard flushes whatever the batch processors
+    // still hold when `main` returns. `let _ = ` would drop it here and the
+    // process would export nothing at all.
+    let _otel = caldav_portal::telemetry::init();
 
     caldav_portal::init_executor();
 
