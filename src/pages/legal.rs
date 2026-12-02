@@ -311,7 +311,7 @@ pub fn Privacy() -> impl IntoView {
             </p>
 
             <Heading text="Contact"/>
-            <p class="text-ink-48">"Questions about this policy: huyvu8051@gmail.com"</p>
+            <p class="text-ink-48">"Questions about this policy: support@opendiy.vn"</p>
         </Prose>
     }
 }
@@ -392,7 +392,7 @@ pub fn Terms() -> impl IntoView {
             <p class="text-ink-48">"These terms are governed by the laws of Vietnam."</p>
 
             <Heading text="Contact"/>
-            <p class="text-ink-48">"huyvu8051@gmail.com"</p>
+            <p class="text-ink-48">"support@opendiy.vn"</p>
         </Prose>
     }
 }
@@ -460,7 +460,7 @@ pub fn Refund() -> impl IntoView {
             </p>
 
             <Heading text="Contact"/>
-            <p class="text-ink-48">"huyvu8051@gmail.com"</p>
+            <p class="text-ink-48">"support@opendiy.vn"</p>
         </Prose>
     }
 }
