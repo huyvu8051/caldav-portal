@@ -24,8 +24,11 @@ pub struct SyncEvent {
     pub action: String,
     pub summary: Option<String>,
     pub detail: Option<String>,
-    /// The calendar's name, so one timeline can carry several of them.
+    /// The calendar's name, for the heading it is filed under.
     pub calendar: String,
+    /// What it is filed *by*. Two calendars can carry the same name -- a
+    /// template duplicated twice -- so the name cannot be the key.
+    pub calendar_uri: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -339,28 +342,36 @@ impl Db {
         Ok(())
     }
 
-    /// Recent sync activity across every calendar this account has linked,
-    /// newest first.
+    /// Recent sync activity, newest first, with its own allowance per
+    /// calendar.
     ///
-    /// One timeline rather than one per calendar, because the question is
-    /// "did my edit arrive", and somebody asking it has just edited one
-    /// thing and does not want to pick which list to look in first.
+    /// `per_calendar`, not a limit on the whole result: one busy calendar
+    /// would otherwise fill the window, and a calendar that has synced
+    /// nothing all day would look identical to one that does not exist.
+    /// Telling those two apart is the reason this page is split up.
     ///
     /// Joined through `calendar_link` rather than filtered on the URI alone:
     /// a collection URI appears on anybody's `/me` and is not a secret, so
     /// it is not an authorisation.
-    pub async fn sync_events(&self, account_id: i64, limit: i64) -> Result<Vec<SyncEvent>> {
+    pub async fn sync_events(&self, account_id: i64, per_calendar: i64) -> Result<Vec<SyncEvent>> {
         let rows = sqlx::query(
-            "SELECT e.at, e.direction, e.action, e.summary, e.detail,
-                    l.display_name
-               FROM sync_event e
-               JOIN calendar_link l ON l.caldav_calendar_uri = e.calendar_uri
-              WHERE l.account_id = $1
-              ORDER BY e.at DESC, e.id DESC
-              LIMIT $2",
+            "SELECT at, direction, action, summary, detail, calendar_uri, display_name
+               FROM (
+                 SELECT e.at, e.direction, e.action, e.summary, e.detail,
+                        e.calendar_uri, l.display_name,
+                        ROW_NUMBER() OVER (
+                          PARTITION BY e.calendar_uri
+                          ORDER BY e.at DESC, e.id DESC
+                        ) AS rn
+                   FROM sync_event e
+                   JOIN calendar_link l ON l.caldav_calendar_uri = e.calendar_uri
+                  WHERE l.account_id = $1
+               ) ranked
+              WHERE rn <= $2
+              ORDER BY at DESC, calendar_uri",
         )
         .bind(account_id)
-        .bind(limit)
+        .bind(per_calendar)
         .fetch_all(&self.pool)
         .await?;
         Ok(rows
@@ -372,6 +383,7 @@ impl Db {
                 summary: r.get("summary"),
                 detail: r.get("detail"),
                 calendar: r.get("display_name"),
+                calendar_uri: r.get("calendar_uri"),
             })
             .collect())
     }
