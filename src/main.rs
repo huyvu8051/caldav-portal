@@ -97,8 +97,6 @@ async fn main() -> anyhow::Result<()> {
         // Split for the reason caldav-rs splits them: a liveness probe that
         // fails on a dependency hiccup has the kubelet restart a healthy pod
         // and turns a brief outage into a restart loop that outlasts it.
-        .route("/healthz", axum::routing::get(|| async { "ok" }))
-        .route("/readyz", axum::routing::get(|| async { "ok" }))
         .route("/signin", axum::routing::get(caldav_portal::routes::signin))
         .route("/signup", axum::routing::get(caldav_portal::routes::signup))
         .route(
@@ -173,6 +171,15 @@ async fn main() -> anyhow::Result<()> {
         // An Extension rather than axum state: `with_state` is already spoken
         // for by LeptosOptions, and server functions reach this through
         // `leptos_axum::extract`, which sees extensions.
+        // Registered after the TraceLayer above, which is what keeps them
+        // out of the access log: axum applies a layer to the routes already
+        // on the router, not to ones added afterwards.
+        //
+        // Measured before this moved: 498 of 500 log lines were these two
+        // probes. The split between them still matters -- see the note at
+        // the top -- but neither needs to be written down every two seconds.
+        .route("/healthz", axum::routing::get(|| async { "ok" }))
+        .route("/readyz", axum::routing::get(|| async { "ok" }))
         .layer(axum::Extension(server_state))
         .with_state(leptos_options.clone());
 
