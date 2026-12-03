@@ -199,27 +199,21 @@ select.field-select {
 }
 "#;
 
-/// Frontend observability: errors and Core Web Vitals, to the Faro receiver
-/// Alloy already runs at faro.opendiy.vn.
+/// Frontend observability: errors and Core Web Vitals, via the official
+/// `@grafana/faro-web-sdk`.
 ///
-/// Not `@grafana/faro-web-sdk`. That bundle is 41KB gzipped -- more than the
-/// rest of this page's assets put together -- and loading it from a CDN
-/// would hand a third-party origin script access to every page, which is
-/// not a trade worth making next to webcaldav's stored CalDAV credentials.
-/// Self-hosting it would mean an assets directory and a Dockerfile change in
-/// two of the three apps.
+/// This replaced a 1.7KB hand-written client that posted the same JSON. The
+/// hand-written one was the right call when the alternative was a 41KB CDN
+/// script; it stopped being the right call once the bundle could be pinned
+/// and served from our own origin, because the SDK brings session
+/// correlation, fetch/XHR instrumentation and gzip for free, and nobody has
+/// to maintain it.
 ///
-/// So this posts the same JSON the receiver already accepts, in 1.7KB
-/// gzipped: `exceptions` from window.onerror and unhandledrejection,
-/// `measurements` from the platform's own PerformanceObserver. Both shapes
-/// were sent to the live endpoint and checked in Loki before this was
-/// written -- they arrive as kind=exception and kind=measurement with the
-/// vitals extracted as queryable numeric fields.
-///
-/// Given up against the real SDK: session continuity across navigations,
-/// automatic fetch/XHR spans, console capture. The endpoint is identical, so
-/// swapping it in later is a change to this constant and nothing else.
-const FARO_JS: &str = include_str!("faro.js");
+/// Two settings in faro-init.js are load-bearing and neither fails loudly:
+/// `sessionTracking`, without which errors arrive unattached to a visit, and
+/// `requestCompression`, without which the wire cost is 4.6x. Both were
+/// found by measuring.
+const FARO_INIT_JS: &str = include_str!("faro-init.js");
 
 pub fn shell(options: LeptosOptions) -> impl IntoView {
     view! {
@@ -240,7 +234,7 @@ pub fn shell(options: LeptosOptions) -> impl IntoView {
                 <AutoReload options=options.clone()/>
                 <HydrationScripts options=options.clone()/>
                 <MetaTags/>
-                // In <head>, not before </body>: the handlers have to be
+                // In <head> and not deferred: the handlers have to be
                 // installed before the app's own scripts can throw.
                 <script>
                     {concat!(
@@ -249,7 +243,8 @@ pub fn shell(options: LeptosOptions) -> impl IntoView {
                         "\"};"
                     )}
                 </script>
-                <script>{FARO_JS}</script>
+                <script src="/pkg/faro-web-sdk.js"></script>
+                <script>{FARO_INIT_JS}</script>
             </head>
             <body class="font-sans text-body text-ink bg-parchment">
                 <App/>

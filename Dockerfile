@@ -41,6 +41,14 @@ RUN HASH=$(sha256sum target/wasm32-unknown-unknown/wasm-release/caldav_portal.wa
     wasm-bindgen target/wasm32-unknown-unknown/wasm-release/caldav_portal.wasm \
       --out-dir pkg --out-name "caldav-portal-$HASH" --target web --no-typescript
 
+# Faro, served from our own origin rather than a CDN, at a pinned version.
+# A third-party script tag runs with full access to the page; fetching the
+# bytes once at build time means they cannot change without a deploy.
+ARG FARO_VERSION=2.16.0
+RUN curl -sfL -o pkg/faro-web-sdk.js \
+      "https://unpkg.com/@grafana/faro-web-sdk@${FARO_VERSION}/dist/bundle/faro-web-sdk.iife.js" && \
+    test -s pkg/faro-web-sdk.js
+
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
 COPY --from=builder /app/target/release/caldav-portal /usr/local/bin/caldav-portal
