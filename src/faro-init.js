@@ -14,11 +14,19 @@
     // if this app ever gains one -- silently never starts.
     sessionTracking: { enabled: true, samplingRate: 1 },
 
-    // Off by default in the SDK, which costs 4.6x on the wire. Measured on
-    // the portal's landing page: 307KB raw over 43 seconds against 66KB
-    // gzipped. Uses the browser's own CompressionStream, so no worker and
-    // no extra bundle. Sentry compresses by default; Faro makes you ask.
-    requestCompression: true,
+    // Off, and not by oversight.
+    //
+    // Turning it on makes the SDK send `Content-Encoding: gzip`, and Alloy's
+    // faro.receiver does not decompress a request body -- it reads the gzip
+    // bytes as JSON and refuses them. Grafana Cloud's collector handles it;
+    // the OSS receiver does not. Measured end to end: with it on, every
+    // payload from every app was dropped and the only evidence anywhere was
+    // "Delivery retries exhausted" in a console nobody watches.
+    //
+    // The cost of leaving it off is 4.6x on the wire -- 307KB raw against
+    // 66KB gzipped over the same 43 seconds. That is the price of the
+    // receiver we actually run, and losing 100% of the data is worse.
+    requestCompression: false,
 
     // No replay here. It belongs on webcaldav, where almost all behaviour is
     // in the browser; these two are mostly server-rendered pages where an
