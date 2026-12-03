@@ -118,3 +118,20 @@ bin-default-features = false
 lib-features = ["hydrate"]
 lib-default-features = false
 hash-files = true
+
+# The wasm the browser downloads, which is a different problem from the
+# server binary: size is the whole cost and every visitor pays it on a cold
+# load.
+#
+# webcaldav's build, measured: the `name` custom section was 7818KB of a
+# 10148KB module -- 77% of the download was Rust function names. Stripping
+# cut its raw module 42%. opt-level='z' with LTO was tried there first and
+# made the module *larger*, so codegen was never the lever.
+#
+# The cost is one-way: a WASM panic now reaches Faro as
+# `wasm-function[8231]` instead of a path through the source. The build is
+# reproducible from the image's commit, so decoding a frame means rebuilding
+# with `strip = false` -- rare, and not worth the bytes on every first visit.
+[profile.wasm-release]
+inherits = "release"
+strip = true

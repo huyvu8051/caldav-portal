@@ -30,15 +30,15 @@ RUN rustup target add wasm32-unknown-unknown
 # nothing to do with the code. The two numbers change together.
 RUN cargo install wasm-bindgen-cli --version 0.2.129 --locked
 COPY --from=planner /app/recipe.json recipe.json
-RUN cargo chef cook --release --recipe-path recipe.json --target wasm32-unknown-unknown --no-default-features --features hydrate
+RUN cargo chef cook --profile wasm-release --recipe-path recipe.json --target wasm32-unknown-unknown --no-default-features --features hydrate
 COPY . .
-RUN cargo build --release --lib --target wasm32-unknown-unknown --no-default-features --features hydrate
+RUN cargo build --profile wasm-release --lib --target wasm32-unknown-unknown --no-default-features --features hydrate
 # Content-hash the bundle name so a changed build gets a new URL and no proxy
 # or browser serves yesterday's wasm against today's server. LEPTOS_OUTPUT_NAME
 # is read at startup so the SSR shell points at this build's hash.
-RUN HASH=$(sha256sum target/wasm32-unknown-unknown/release/caldav_portal.wasm | cut -c1-12) && \
+RUN HASH=$(sha256sum target/wasm32-unknown-unknown/wasm-release/caldav_portal.wasm | cut -c1-12) && \
     echo "caldav-portal-$HASH" > /app/output-name.txt && \
-    wasm-bindgen target/wasm32-unknown-unknown/release/caldav_portal.wasm \
+    wasm-bindgen target/wasm32-unknown-unknown/wasm-release/caldav_portal.wasm \
       --out-dir pkg --out-name "caldav-portal-$HASH" --target web --no-typescript
 
 FROM debian:bookworm-slim
