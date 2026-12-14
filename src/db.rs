@@ -205,14 +205,24 @@ impl Db {
             .bind(0x6361_6c64_7061_7274_i64)
             .execute(&mut *tx)
             .await?;
-        // One file, because there is no deployed database to carry forward.
-        // Any later migration is concatenated here rather than run as its own
-        // transaction: together they are one unit of "bring this database up
-        // to date", and a crash between two of them would leave a shape no
-        // code expects.
-        sqlx::raw_sql(include_str!("../migrations/0001_schema.sql"))
-            .execute(&mut *tx)
-            .await?;
+        // Concatenated rather than run as separate transactions: together
+        // they are one unit of "bring this database up to date", and a crash
+        // between two of them would leave a shape no code expects.
+        //
+        // 0001 is the baseline and describes a new database. 0002 is what
+        // changes an old one, and the pair is not interchangeable -- the
+        // baseline went out alone once, altered nothing on the deployed
+        // database, and crash-looped the portal while the bridge quietly
+        // synced nothing. Order matters as much as content: 0001 has to stay
+        // valid against a pre-baseline schema, which is why the one index
+        // that depends on a new column lives in 0002.
+        sqlx::raw_sql(concat!(
+            include_str!("../migrations/0001_schema.sql"),
+            "\n",
+            include_str!("../migrations/0002_upgrade_from_calendar_link.sql"),
+        ))
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await
     }
 

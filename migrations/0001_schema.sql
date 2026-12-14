@@ -394,15 +394,13 @@ CREATE TABLE IF NOT EXISTS sync_pair (
     UNIQUE (source_id, target_id)
 );
 
--- At most one sync per calendar carries the calendar-to-source direction.
---
--- A partial unique index, so the invariant is the database's. The
--- alternative is a column the application promises to keep true, and the
--- failure it permits -- three sources each importing the other two's events
--- on every pass -- is one that compounds silently between the moment it
--- starts and the moment somebody opens their calendar.
-CREATE UNIQUE INDEX IF NOT EXISTS sync_pair_inbox
-    ON sync_pair (target_id) WHERE receives_new;
+-- `sync_pair_inbox`, the partial unique index on `receives_new`, is created
+-- in 0002 and not here. It has to be: this file runs against databases that
+-- predate the column, where `WHERE receives_new` is an error rather than a
+-- no-op -- and an error in the first statement means the second file never
+-- runs to add the column. That exact ordering crash-looped the deployed
+-- portal. Every statement here must be valid against both a database this
+-- file created and one it did not.
 
 CREATE INDEX IF NOT EXISTS sync_pair_account_idx ON sync_pair (account_id);
 CREATE INDEX IF NOT EXISTS sync_pair_source_idx  ON sync_pair (source_id);
