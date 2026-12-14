@@ -685,3 +685,57 @@ async fn the_same_database_twice_is_still_absorbed() {
         .expect("a replay must not be an error");
     assert!(replay.is_none(), "a replay must report the link as taken");
 }
+
+/// Reading a link whose destination is Google must not panic.
+///
+/// `calendar_link.caldav_calendar_uri` became nullable when the Google
+/// destination arrived, and `links()` was still reading it as a plain
+/// `String`. Every Google link would have made `/me` panic on load -- not
+/// the link's own row, the whole page, for an account that had one. It never
+/// fired in development because nothing had created a Google link yet, which
+/// is exactly the kind of gap a test closes and a manual check does not.
+#[tokio::test]
+async fn a_google_link_is_readable_rather_than_a_panic() {
+    use caldav_portal::db::LinkDestination;
+
+    let db = db().await;
+    let account = db.upsert_account(&sub(), "g@example.com").await.unwrap();
+    let conn = db
+        .put_notion_connection(account, "secret_t", "ws-g", "Workspace", "bot")
+        .await
+        .unwrap();
+    let google = db
+        .put_google_connection(account, &sub(), "g@example.com", "1//refresh")
+        .await
+        .unwrap();
+
+    let link = db
+        .claim_google_link(
+            account,
+            conn,
+            "db-g",
+            "Work",
+            google,
+            "cal@group.calendar.google.com",
+        )
+        .await
+        .unwrap()
+        .expect("a fresh database is not a replay");
+
+    let links = db.links(account).await.unwrap();
+    let row = links
+        .iter()
+        .find(|l| l.id == link)
+        .expect("the link is listed");
+    match &row.destination {
+        LinkDestination::Google { calendar_id, email } => {
+            assert_eq!(calendar_id, "cal@group.calendar.google.com");
+            // Carried from the connection, so the row can say *which*
+            // account without a second query per link.
+            assert_eq!(email, "g@example.com");
+        }
+        other => panic!("expected a google destination, got {other:?}"),
+    }
+    // The key everything the bridge stores is filed under.
+    assert_eq!(row.destination.key(), "cal@group.calendar.google.com");
+}

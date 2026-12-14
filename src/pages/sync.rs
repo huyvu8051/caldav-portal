@@ -95,7 +95,7 @@ pub async fn recent() -> Result<Option<Vec<CalendarLog>>, ServerFnError> {
 
     let order: Vec<(String, String)> = links
         .into_iter()
-        .map(|l| (l.display_name, l.calendar_uri))
+        .map(|l| (l.display_name, l.destination.key().to_string()))
         .collect();
     Ok(Some(group(&order, lines)))
 }

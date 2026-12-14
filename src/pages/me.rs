@@ -11,9 +11,17 @@ use serde::{Deserialize, Serialize};
 pub struct CalendarLink {
     pub id: i64,
     pub name: String,
-    /// The collection path. Joined with the server origin for display,
-    /// because a client that cannot discover needs the whole URL.
+    /// The collection path, for a CalDAV link. Joined with the server
+    /// origin for display, because a client that cannot discover needs the
+    /// whole URL. Empty for a Google link, which has no URL to hand anyone.
     pub uri: String,
+    /// The Google calendar this writes into, as "<calendar> · <account>".
+    ///
+    /// Empty for a CalDAV link. Two fields rather than an enum here because
+    /// this struct crosses the server-function boundary and the view reads
+    /// both with `is_empty()` -- the database already refuses a row with
+    /// neither, so the pair cannot disagree.
+    pub google: String,
     /// Where this calendar lives in Notion. Empty when the link predates
     /// template duplication and has no database recorded.
     pub notion_url: String,
@@ -356,7 +364,20 @@ async fn links(
         .map(|l| CalendarLink {
             id: l.id,
             name: l.display_name,
-            uri: l.calendar_uri,
+            uri: match &l.destination {
+                crate::db::LinkDestination::Caldav { collection } => collection.clone(),
+                crate::db::LinkDestination::Google { .. } => String::new(),
+            },
+            google: match &l.destination {
+                crate::db::LinkDestination::Caldav { .. } => String::new(),
+                crate::db::LinkDestination::Google { calendar_id, email } => {
+                    if email.is_empty() {
+                        calendar_id.clone()
+                    } else {
+                        format!("{calendar_id} · {email}")
+                    }
+                }
+            },
             // notion.so accepts the id with the dashes stripped, which is
             // the form Notion's own links use.
             notion_url: l
@@ -554,10 +575,16 @@ pub async fn unlink(link_id: i64) -> Result<Credentials, ServerFnError> {
         .await
         .map_err(|e| ServerFnError::new(format!("could not read the credential: {e}")))?;
 
-    crate::caldav_client::CaldavClient::new(&server.caldav_public_url)
-        .delete_calendar(&username, &password, &link.calendar_uri)
-        .await
-        .map_err(|e| ServerFnError::new(format!("could not remove the calendar: {e}")))?;
+    // A Google link has no collection of ours to remove. Deleting the
+    // Google calendar itself would be wrong twice over: the portal did not
+    // create it, and it is where the person keeps their actual appointments.
+    // Unlinking stops the sync and leaves their calendar as it stands.
+    if let crate::db::LinkDestination::Caldav { collection } = &link.destination {
+        crate::caldav_client::CaldavClient::new(&server.caldav_public_url)
+            .delete_calendar(&username, &password, collection)
+            .await
+            .map_err(|e| ServerFnError::new(format!("could not remove the calendar: {e}")))?;
+    }
 
     server
         .db
@@ -1036,6 +1063,12 @@ fn LinkList(
                         let url = Signal::derive(move || {
                             format!("{}{}", base.get().trim_end_matches('/'), uri)
                         });
+                        // A Google link has no URL anyone can paste into a
+                        // calendar client -- the calendar already lives in
+                        // their Google account. Showing an empty CopyRow
+                        // would offer a copy button for nothing.
+                        let google = l.google.clone();
+                        let is_google = !google.is_empty();
                         let notion = l.notion_url.clone();
                         let has_notion = !notion.is_empty();
                         let id = l.id;
@@ -1057,7 +1090,23 @@ fn LinkList(
                         let confirming = RwSignal::new(false);
                         view! {
                             <div>
-                                <CopyRow label=l.name.clone() value=url testid="link-url"/>
+                                <Show
+                                    when=move || !is_google
+                                    fallback={
+                                        let name = l.name.clone();
+                                        let google = google.clone();
+                                        move || view! {
+                                            <div class="px-4 py-3" data-testid="link-google">
+                                                <p class="text-body">{name.clone()}</p>
+                                                <p class="text-caption text-ink-48">
+                                                    "Google · " {google.clone()}
+                                                </p>
+                                            </div>
+                                        }
+                                    }
+                                >
+                                    <CopyRow label=l.name.clone() value=url testid="link-url"/>
+                                </Show>
                                 <dl
                                     data-testid="link-meta"
                                     class="px-4 pb-2 -mt-1 text-caption text-ink-48

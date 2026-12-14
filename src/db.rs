@@ -32,12 +32,39 @@ pub struct SyncEvent {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinkDestination {
+    Caldav { collection: String },
+    Google { calendar_id: String, email: String },
+}
+
+impl LinkDestination {
+    /// The key everything the bridge stores is filed under -- `sync_cursor`,
+    /// `event_link`, `notion_target` are all keyed by it. The portal needs it
+    /// to read a link's sync log back.
+    pub fn key(&self) -> &str {
+        match self {
+            LinkDestination::Caldav { collection } => collection,
+            LinkDestination::Google { calendar_id, .. } => calendar_id,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CalendarLink {
     pub id: i64,
     pub display_name: String,
-    /// The collection path. Shown to the user as a full URL, because some
-    /// clients cannot discover a calendar and have to be handed one.
-    pub calendar_uri: String,
+    /// Where this link writes.
+    ///
+    /// `Caldav` carries the collection path, shown as a full URL because
+    /// some clients cannot discover a calendar and have to be handed one.
+    /// `Google` carries the calendar id, which is not a URL anybody can
+    /// paste anywhere -- so the row says the account instead.
+    ///
+    /// An enum rather than two nullable fields because the database already
+    /// refuses to hold both or neither (`calendar_link_one_destination`),
+    /// and a pair of Options here would let code exist for a state the
+    /// database cannot produce.
+    pub destination: LinkDestination,
     /// The Notion database this calendar is bound to, for the link that
     /// opens it. `None` only for links made before duplication existed.
     pub notion_database_id: Option<String>,
@@ -395,9 +422,11 @@ impl Db {
     pub async fn links(&self, account_id: i64) -> Result<Vec<CalendarLink>> {
         let rows = sqlx::query(
             "SELECT l.id, l.display_name, l.caldav_calendar_uri, l.notion_database_id,
-                    l.notion_connection_id, c.workspace_name
+                    l.notion_connection_id, c.workspace_name,
+                    l.google_calendar_id, g.email AS google_email
              FROM calendar_link l
              JOIN notion_connection c ON c.id = l.notion_connection_id
+             LEFT JOIN google_connection g ON g.id = l.google_connection_id
              WHERE l.account_id = $1 ORDER BY l.created_at",
         )
         .bind(account_id)
@@ -408,7 +437,23 @@ impl Db {
             .map(|r| CalendarLink {
                 id: r.get("id"),
                 display_name: r.get("display_name"),
-                calendar_uri: r.get("caldav_calendar_uri"),
+                // The CHECK constraint guarantees exactly one is set, so the
+                // fallback is unreachable rather than a default. Reading the
+                // CalDAV column as a plain String would panic on a Google
+                // row, which is how this was found.
+                destination: match r.get::<Option<String>, _>("google_calendar_id") {
+                    Some(calendar_id) => LinkDestination::Google {
+                        calendar_id,
+                        email: r
+                            .get::<Option<String>, _>("google_email")
+                            .unwrap_or_default(),
+                    },
+                    None => LinkDestination::Caldav {
+                        collection: r
+                            .get::<Option<String>, _>("caldav_calendar_uri")
+                            .unwrap_or_default(),
+                    },
+                },
                 notion_database_id: r.get("notion_database_id"),
                 notion_connection_id: r.get("notion_connection_id"),
                 notion_workspace_name: r.get("workspace_name"),
