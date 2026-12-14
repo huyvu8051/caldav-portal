@@ -520,6 +520,37 @@ impl Db {
         tx.commit().await
     }
 
+    /// Whether nothing syncs into this calendar yet.
+    ///
+    /// Used to refuse a Notion round trip aimed at a calendar that already
+    /// has a source. The sync table can still connect a second one -- that
+    /// is the many-to-many the model means -- but the OAuth path cannot,
+    /// because consent duplicates a database and a refusal afterwards
+    /// leaves one stranded.
+    ///
+    /// `true` for a calendar the portal does not hold at all: the flow
+    /// creates it, which is the ordinary case.
+    pub async fn target_is_free(
+        &self,
+        account_id: i64,
+        kind: Kind,
+        external_id: &str,
+    ) -> Result<bool> {
+        let row = sqlx::query(
+            "SELECT NOT EXISTS (
+               SELECT 1 FROM sync_pair p
+                 JOIN resource t ON t.id = p.target_id
+                WHERE p.account_id = $1 AND t.kind = $2 AND t.external_id = $3
+             ) AS free",
+        )
+        .bind(account_id)
+        .bind(kind.as_str())
+        .bind(external_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(row.get("free"))
+    }
+
     /// Removes one sync. Both resources stay.
     ///
     /// This is the whole of it, and the restraint is the point. Removing a

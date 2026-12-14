@@ -1270,3 +1270,145 @@ async fn a_chosen_destination_comes_back_from_the_round_trip() {
         Some((id, "add".to_string(), None)),
     );
 }
+
+/// The same two things cannot be connected twice.
+///
+/// Through `pair_resources`, which is what the Syncs form calls, rather
+/// than through raw SQL. The unique index is the guarantee; this is the
+/// path that has to meet it and report it rather than swallow it.
+#[tokio::test]
+async fn connecting_the_same_two_things_twice_is_refused() {
+    use caldav_portal::db::Kind;
+
+    let db = db().await;
+    let account = db.upsert_account(&sub(), "p@example.com").await.unwrap();
+    let conn = db
+        .put_notion_connection(account, "tok", &username(), "W", "b")
+        .await
+        .unwrap();
+    let source = db
+        .put_resource(
+            account,
+            Kind::NotionDatabase,
+            &format!("db-{}", sub()),
+            "Work",
+            Some(conn),
+        )
+        .await
+        .unwrap();
+    let target = db
+        .put_resource(
+            account,
+            Kind::CaldavCalendar,
+            &format!("/calendars/u1/{}/", username()),
+            "Work",
+            None,
+        )
+        .await
+        .unwrap();
+
+    assert!(db
+        .pair_resources(account, source, target)
+        .await
+        .unwrap()
+        .is_some());
+    assert!(
+        db.pair_resources(account, source, target)
+            .await
+            .unwrap()
+            .is_none(),
+        "the same pair was recorded twice"
+    );
+    assert_eq!(db.pairs(account).await.unwrap().len(), 1);
+}
+
+/// Nobody can connect somebody else's resources.
+#[tokio::test]
+async fn resources_from_another_account_cannot_be_connected() {
+    use caldav_portal::db::Kind;
+
+    let db = db().await;
+    let mine = db.upsert_account(&sub(), "a@example.com").await.unwrap();
+    let theirs = db.upsert_account(&sub(), "b@example.com").await.unwrap();
+    let conn = db
+        .put_notion_connection(theirs, "tok", &username(), "W", "b")
+        .await
+        .unwrap();
+    let their_source = db
+        .put_resource(
+            theirs,
+            Kind::NotionDatabase,
+            &format!("db-{}", sub()),
+            "Theirs",
+            Some(conn),
+        )
+        .await
+        .unwrap();
+    let their_target = db
+        .put_resource(
+            theirs,
+            Kind::CaldavCalendar,
+            &format!("/calendars/u1/{}/", username()),
+            "Theirs",
+            None,
+        )
+        .await
+        .unwrap();
+
+    assert!(db
+        .pair_resources(mine, their_source, their_target)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(db.pairs(theirs).await.unwrap().is_empty());
+}
+
+/// A calendar that already has a source refuses the OAuth path.
+///
+/// Not the sync table -- that is how a second source is meant to be added,
+/// and it needs no round trip. This is the path that duplicates a Notion
+/// database during consent, so it has to refuse *before* going, or there is
+/// a database nobody asked for by the time it could say no.
+#[tokio::test]
+async fn a_filled_calendar_refuses_a_fresh_notion_round_trip() {
+    use caldav_portal::db::Kind;
+
+    let db = db().await;
+    let account = db.upsert_account(&sub(), "f@example.com").await.unwrap();
+    let conn = db
+        .put_notion_connection(account, "tok", &username(), "W", "b")
+        .await
+        .unwrap();
+    let uri = format!("/calendars/u1/{}/", username());
+
+    // Nothing holds it yet: the flow would create it, which is ordinary.
+    assert!(db
+        .target_is_free(account, Kind::CaldavCalendar, &uri)
+        .await
+        .unwrap());
+
+    db.claim_pair(
+        account,
+        conn,
+        &format!("db-{}", sub()),
+        "Work",
+        into_caldav(&uri, "Work"),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    assert!(
+        !db.target_is_free(account, Kind::CaldavCalendar, &uri)
+            .await
+            .unwrap(),
+        "a calendar with a source was offered to a round trip that would duplicate another"
+    );
+    // Somebody else's calendar at the same path is not this account's
+    // business either way -- scoped, like every other read here.
+    let other = db.upsert_account(&sub(), "o@example.com").await.unwrap();
+    assert!(db
+        .target_is_free(other, Kind::CaldavCalendar, &uri)
+        .await
+        .unwrap());
+}

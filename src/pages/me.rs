@@ -672,19 +672,38 @@ pub async fn my_google_calendars() -> Result<Vec<GoogleCalendar>, ServerFnError>
         )
         .await;
 
-    let taken: std::collections::HashSet<String> = server
+    // Held, not synced. Filtering on `sync_pair` is what this did, and it
+    // offered back every calendar the portal already holds but is not
+    // currently syncing -- so the Google section listed a calendar and the
+    // picker beneath it offered the same one again, and taking the offer
+    // ran a fresh Notion consent and duplicated a second database onto a
+    // calendar that already had one.
+    let held: Vec<String> = server
         .db
-        .pairs(account_id)
+        .resources(account_id, crate::db::Kind::GoogleCalendar)
         .await
-        .map_err(|e| ServerFnError::new(format!("could not list links: {e}")))?
+        .map_err(|e| ServerFnError::new(format!("could not list calendars: {e}")))?
         .into_iter()
-        .filter(|p| p.target.kind == crate::db::Kind::GoogleCalendar)
-        .map(|p| p.target.external_id)
+        .map(|r| r.external_id)
         .collect();
 
-    Ok(listed
+    Ok(free_calendars(listed, &held))
+}
+
+/// The calendars the portal does not already hold.
+///
+/// Split from the request so the rule can be tested without a network. It
+/// is one `contains`, and getting it wrong is how the same calendar ends up
+/// listed twice on one screen.
+#[cfg(feature = "ssr")]
+fn free_calendars(
+    listed: Vec<crate::google_api::Calendar>,
+    held: &[String],
+) -> Vec<GoogleCalendar> {
+    let held: std::collections::HashSet<&str> = held.iter().map(String::as_str).collect();
+    listed
         .into_iter()
-        .filter(|c| !taken.contains(&c.id))
+        .filter(|c| !held.contains(c.id.as_str()))
         .map(|c| GoogleCalendar {
             id: c.id.clone(),
             connect_href: format!(
@@ -694,7 +713,51 @@ pub async fn my_google_calendars() -> Result<Vec<GoogleCalendar>, ServerFnError>
             summary: c.summary,
             primary: c.primary,
         })
-        .collect())
+        .collect()
+}
+
+#[cfg(all(test, feature = "ssr"))]
+mod picker_tests {
+    use super::*;
+    use crate::google_api::Calendar;
+
+    fn cal(id: &str) -> Calendar {
+        Calendar {
+            id: id.into(),
+            summary: id.into(),
+            primary: false,
+            writable: true,
+        }
+    }
+
+    #[test]
+    fn a_calendar_the_portal_already_holds_is_not_offered_again() {
+        // The bug this closes was visible on one screen: the Google section
+        // listed "Personal", and "Add another calendar from this account"
+        // offered "Personal" directly underneath it.
+        let free = free_calendars(
+            vec![cal("me@gmail.com"), cal("family@group.calendar.google.com")],
+            &["me@gmail.com".to_string()],
+        );
+        let ids: Vec<&str> = free.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["family@group.calendar.google.com"]);
+    }
+
+    #[test]
+    fn holding_none_offers_everything() {
+        assert_eq!(free_calendars(vec![cal("a"), cal("b")], &[]).len(), 2);
+    }
+
+    #[test]
+    fn the_calendar_id_is_encoded_into_the_href() {
+        // A calendar id is an email address at minimum -- `@` and `.` -- and
+        // the primary one *is* the account's address.
+        let free = free_calendars(vec![cal("me@gmail.com")], &[]);
+        assert_eq!(
+            free[0].connect_href,
+            "/notion/connect?google_calendar=me%40gmail.com"
+        );
+    }
 }
 
 /// Whether any Notion connection has been refused.
@@ -1080,6 +1143,14 @@ fn Notice() -> impl IntoView {
                          database so the columns it relies on are known.",
                     ),
                     "cancelled" => ("note", "Nothing was connected."),
+                    // Refused before Notion was asked, which is the point:
+                    // consent duplicates a database, so letting the round
+                    // trip run would have made one nobody wanted and then
+                    // refused to use it.
+                    "already-filled" => (
+                        "note",
+                        "That calendar already has a source. Remove the sync first, or                          connect another database to it from the Syncs list -- connecting                          through Notion here would duplicate a second database for it.",
+                    ),
                     "expired" => ("note", "That took too long. Try again."),
                     "calendar" => (
                         "note",

@@ -204,6 +204,26 @@ pub async fn notion_connect(
         (None, Some(uri)) => Some((crate::db::Kind::CaldavCalendar, uri)),
         (None, None) => None,
     };
+    // Refused here rather than on the way back, because Notion duplicates
+    // the calendar database during consent: by the callback there is
+    // already a database nobody asked for, and the only choices left are
+    // to use it or to strand it. The sync table is where a calendar gets
+    // a second source, and it needs no round trip at all.
+    if let Some((kind, external_id)) = target {
+        match server
+            .db
+            .target_is_free(account_id, kind, external_id)
+            .await
+        {
+            Ok(false) => return Redirect::to("/me?notion=already-filled").into_response(),
+            Ok(true) => {}
+            Err(e) => {
+                tracing::error!(error = %e, "could not check the chosen calendar");
+                return Redirect::to("/me?error=db").into_response();
+            }
+        }
+    }
+
     let state = crate::oidc::random_token();
     if let Err(e) = server
         .db
