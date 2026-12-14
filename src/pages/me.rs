@@ -26,6 +26,14 @@ pub struct CalendarLink {
     pub notion_workspace_name: String,
 }
 
+/// One Google calendar, as the picker needs it.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct GoogleCalendar {
+    pub id: String,
+    pub summary: String,
+    pub primary: bool,
+}
+
 /// A connected Google account, as the page needs it.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct GoogleAccount {
@@ -368,6 +376,58 @@ async fn google_state(
         .await
         .map_err(|e| ServerFnError::new(format!("could not read the google connection: {e}")))?
         .map(|(email, broken)| GoogleAccount { email, broken }))
+}
+
+/// The Google calendars this account can sync into.
+///
+/// Empty for an account with no Google connection, and for one whose grant
+/// has been refused -- in both cases the page offers connecting rather than
+/// choosing, so there is nothing a list would add.
+#[server]
+pub async fn my_google_calendars() -> Result<Vec<GoogleCalendar>, ServerFnError> {
+    let Some((server, account_id)) = session().await? else {
+        return Ok(Vec::new());
+    };
+    let Some(google) = server.google.as_ref() else {
+        return Ok(Vec::new());
+    };
+    let Some((_, refresh_token)) = server
+        .db
+        .google_grant(account_id)
+        .await
+        .map_err(|e| ServerFnError::new(format!("could not read the google grant: {e}")))?
+    else {
+        return Ok(Vec::new());
+    };
+
+    let token = match crate::google_api::access_token(
+        &refresh_token,
+        &google.client_id,
+        google.refresh_secret(),
+    )
+    .await
+    {
+        Ok(t) => t,
+        // A revoked grant is recorded where the page can show it, not only
+        // logged: this is the portal's own chance to discover it, and
+        // without this the bridge would be the only one to find out.
+        Err(e) if e == "invalid_grant" => {
+            let _ = server.db.mark_google_invalid(account_id).await;
+            return Ok(Vec::new());
+        }
+        Err(e) => return Err(ServerFnError::new(format!("google token: {e}"))),
+    };
+
+    Ok(crate::google_api::calendars(&token)
+        .await
+        .map_err(|e| ServerFnError::new(format!("google calendars: {e}")))?
+        .into_iter()
+        .map(|c| GoogleCalendar {
+            id: c.id,
+            summary: c.summary,
+            primary: c.primary,
+        })
+        .collect())
 }
 
 /// Whether any Notion connection has been refused.
@@ -1142,6 +1202,68 @@ fn LinkList(
     }
 }
 
+/// The list of Google calendars, each one a way to start a link.
+///
+/// Picking happens *before* Notion rather than after. Notion duplicates the
+/// calendar database during consent, so by the time the browser returns there
+/// is a database and nothing left to choose -- the Google calendar is the one
+/// decision that has to be made first, and it rides through the round trip in
+/// `notion_flow`.
+///
+/// A calendar already linked is still listed. Deciding otherwise would mean
+/// loading the links here to compare, and the claim is guarded by a unique
+/// index anyway: picking a taken one fails with a message instead of silently
+/// making a second link.
+fn google_picker() -> impl IntoView {
+    let calendars = Resource::new(|| (), |_| my_google_calendars());
+    view! {
+        <Suspense fallback=|| view! { <p class="text-caption text-ink-48">"Loading calendars…"</p> }>
+            {move || Suspend::new(async move {
+                match calendars.await {
+                    Err(e) => view! {
+                        <p class="text-caption text-danger">{format!("Could not read your calendars: {e}")}</p>
+                    }.into_any(),
+                    Ok(cs) if cs.is_empty() => view! {
+                        // Not an error: an account whose every calendar is
+                        // read-only has nothing to pick, and saying which is
+                        // kinder than an empty box.
+                        <p class="text-caption text-ink-48">
+                            "No calendars you can write to."
+                        </p>
+                    }.into_any(),
+                    Ok(cs) => view! {
+                        <p class="text-caption text-ink-48 mb-2">
+                            "Sync a Notion database into:"
+                        </p>
+                        <ul class="flex flex-col gap-2">
+                            {cs.into_iter().map(|c| {
+                                let href = format!(
+                                    "/notion/connect?google_calendar={}",
+                                    crate::notion_oauth::urlencode(&c.id),
+                                );
+                                view! {
+                                    <li>
+                                        <a
+                                            href=href
+                                            class="w-full h-11 px-4 inline-flex items-center justify-between
+                                                   rounded-xl border border-hairline no-underline text-body"
+                                        >
+                                            <span>{c.summary}</span>
+                                            <Show when=move || c.primary>
+                                                <span class="text-caption text-ink-48">"primary"</span>
+                                            </Show>
+                                        </a>
+                                    </li>
+                                }
+                            }).collect_view()}
+                        </ul>
+                    }.into_any(),
+                }
+            })}
+        </Suspense>
+    }
+}
+
 /// The Google account row.
 ///
 /// Three states and not two. "Never connected" offers the connect; "connected"
@@ -1182,9 +1304,10 @@ fn google_row(google: Option<GoogleAccount>) -> impl IntoView {
                     />
                 }.into_any(),
                 Some(g) => view! {
-                    <p class="text-caption text-ink-muted">
+                    <p class="text-caption text-ink-48 mb-2">
                         "Google connected as " {g.email.clone()}
                     </p>
+                    {google_picker()}
                 }.into_any(),
             }}
         </div>

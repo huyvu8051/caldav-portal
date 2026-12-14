@@ -114,6 +114,8 @@ impl Db {
             include_str!("../migrations/0011_sync_event.sql"),
             "\n",
             include_str!("../migrations/0012_google.sql"),
+            "\n",
+            include_str!("../migrations/0013_google_pick.sql"),
         ))
         .execute(&mut *tx)
         .await?;
@@ -502,28 +504,91 @@ impl Db {
         state: &str,
         account_id: i64,
         intent: &str,
+        google_calendar_id: Option<&str>,
     ) -> Result<()> {
-        sqlx::query("INSERT INTO notion_flow (state, account_id, intent) VALUES ($1, $2, $3)")
-            .bind(state)
-            .bind(account_id)
-            .bind(intent)
-            .execute(&self.pool)
-            .await?;
+        sqlx::query(
+            "INSERT INTO notion_flow (state, account_id, intent, google_calendar_id)
+             VALUES ($1, $2, $3, $4)",
+        )
+        .bind(state)
+        .bind(account_id)
+        .bind(intent)
+        .bind(google_calendar_id)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 
     /// Consumes the flow, like `finish_login`: a replayed callback must find
     /// nothing rather than attach a second grant.
-    pub async fn finish_notion_flow(&self, state: &str) -> Result<Option<(i64, String)>> {
+    pub async fn finish_notion_flow(
+        &self,
+        state: &str,
+    ) -> Result<Option<(i64, String, Option<String>)>> {
         let row = sqlx::query(
             "DELETE FROM notion_flow
              WHERE state = $1 AND created_at > now() - interval '10 minutes'
-             RETURNING account_id, intent",
+             RETURNING account_id, intent, google_calendar_id",
         )
         .bind(state)
         .fetch_optional(&self.pool)
         .await?;
-        Ok(row.map(|r| (r.get("account_id"), r.get("intent"))))
+        Ok(row.map(|r| {
+            (
+                r.get("account_id"),
+                r.get("intent"),
+                r.get("google_calendar_id"),
+            )
+        }))
+    }
+
+    /// Claims a link whose destination is a Google calendar.
+    ///
+    /// The conflict target is the same as `claim_link`'s and for the same
+    /// reason: a replayed callback must find the link already there rather
+    /// than make a second one for the same Notion database. The partial
+    /// unique index on the Google destination catches the other direction --
+    /// two databases aimed at one calendar -- as an error rather than
+    /// swallowing it.
+    pub async fn claim_google_link(
+        &self,
+        account_id: i64,
+        connection_id: i64,
+        database_id: &str,
+        display_name: &str,
+        google_connection_id: i64,
+        google_calendar_id: &str,
+    ) -> Result<Option<i64>> {
+        let row = sqlx::query(
+            "INSERT INTO calendar_link
+               (account_id, notion_connection_id, notion_database_id, display_name,
+                google_connection_id, google_calendar_id)
+             VALUES ($1, $2, $3, $4, $5, $6)
+             ON CONFLICT (account_id, notion_database_id) DO NOTHING
+             RETURNING id",
+        )
+        .bind(account_id)
+        .bind(connection_id)
+        .bind(database_id)
+        .bind(display_name)
+        .bind(google_connection_id)
+        .bind(google_calendar_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|r| r.get("id")))
+    }
+
+    /// The Google grant to write with, for an account that has one.
+    pub async fn google_grant(&self, account_id: i64) -> Result<Option<(i64, String)>> {
+        let row = sqlx::query(
+            "SELECT id, refresh_token FROM google_connection
+             WHERE account_id = $1 AND token_invalid_since IS NULL
+             ORDER BY created_at LIMIT 1",
+        )
+        .bind(account_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|r| (r.get("id"), r.get("refresh_token"))))
     }
 
     /// Records a grant, replacing any previous one for the same workspace.
@@ -586,6 +651,22 @@ impl Db {
     /// so the recorded time is when it was *first* seen to fail, not when it
     /// was last retried. The difference matters for telling someone how long
     /// their calendar has been stale.
+    /// Records that Google refused this account's grant.
+    ///
+    /// By account rather than by connection id: the portal discovers this
+    /// while listing calendars, where it has an account and one grant, and
+    /// `google_grant` already picks the single live one.
+    pub async fn mark_google_invalid(&self, account_id: i64) -> Result<()> {
+        sqlx::query(
+            "UPDATE google_connection SET token_invalid_since = now()
+             WHERE account_id = $1 AND token_invalid_since IS NULL",
+        )
+        .bind(account_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     pub async fn mark_notion_invalid(&self, connection_id: i64) -> Result<()> {
         sqlx::query(
             "UPDATE notion_connection SET token_invalid_since = now()

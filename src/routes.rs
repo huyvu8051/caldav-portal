@@ -167,6 +167,10 @@ async fn account_of(server: &ServerState, jar: &CookieJar) -> Option<i64> {
 
 #[derive(Deserialize)]
 pub struct ConnectQuery {
+    /// Set when the destination is a Google calendar the person already
+    /// picked. Absent is the CalDAV destination, which is every link made
+    /// before Google existed here.
+    google_calendar: Option<String>,
     /// `reconnect` replaces a dead token and must not create a calendar.
     /// Anything else, including absent, means "add a calendar".
     #[serde(default)]
@@ -190,7 +194,7 @@ pub async fn notion_connect(
     let state = crate::oidc::random_token();
     if let Err(e) = server
         .db
-        .start_notion_flow(&state, account_id, intent)
+        .start_notion_flow(&state, account_id, intent, q.google_calendar.as_deref())
         .await
     {
         tracing::error!(error = %e, "could not record the notion flow");
@@ -318,7 +322,9 @@ pub async fn notion_callback(
     // Consumed before the exchange, so a replayed callback cannot attach a
     // second grant. This is also what ties the grant to the account that
     // started the flow rather than to whoever happens to be holding a cookie.
-    let Ok(Some((account_id, intent))) = server.db.finish_notion_flow(&state).await else {
+    let Ok(Some((account_id, intent, google_calendar))) =
+        server.db.finish_notion_flow(&state).await
+    else {
         tracing::warn!("notion callback with an unknown or expired state");
         return Redirect::to("/me?notion=expired").into_response();
     };
@@ -365,7 +371,15 @@ pub async fn notion_callback(
         return Redirect::to("/me?notion=reconnected").into_response();
     }
 
-    match link_duplicated(&server, account_id, connection_id, &grant).await {
+    match link_duplicated(
+        &server,
+        account_id,
+        connection_id,
+        &grant,
+        google_calendar.as_deref(),
+    )
+    .await
+    {
         Ok(true) => Redirect::to("/me?notion=connected").into_response(),
         // They pressed "select existing pages" rather than duplicating, so
         // no database came back. Nothing is broken; there is simply nothing
@@ -428,6 +442,9 @@ async fn link_duplicated(
     account_id: i64,
     connection_id: i64,
     grant: &crate::notion_oauth::Grant,
+    // The Google calendar chosen before the round trip began, if this link
+    // is for Google rather than for caldav-rs.
+    google_calendar: Option<&str>,
 ) -> Result<bool, String> {
     let Some(database_id) = grant.duplicated_template_id.as_deref() else {
         return Ok(false);
@@ -473,6 +490,45 @@ async fn link_duplicated(
         }
         Err(e) => return Err(e.to_string()),
     };
+
+    // A Google link has its destination already; nothing is created here and
+    // the CalDAV credential this function read is not used. The claim still
+    // goes through the same conflict target, so a replayed callback finds the
+    // link rather than making a second one.
+    if let Some(calendar_id) = google_calendar {
+        let Some((google_connection_id, _)) = server
+            .db
+            .google_grant(account_id)
+            .await
+            .map_err(|e| e.to_string())?
+        else {
+            // The grant was revoked between picking and coming back. Saying
+            // so beats a link that exists and cannot sync.
+            return Err("the Google connection is no longer usable".into());
+        };
+        let taken: Vec<String> = server
+            .db
+            .links(account_id)
+            .await
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|l| l.display_name)
+            .collect();
+        let title = unique_display_name(&db.title, &taken);
+        server
+            .db
+            .claim_google_link(
+                account_id,
+                connection_id,
+                database_id,
+                &title,
+                google_connection_id,
+                calendar_id,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        return Ok(true);
+    }
 
     let collection = format!("/calendars/{username}/{}/", collection_slug(database_id));
 

@@ -16,6 +16,7 @@ pub mod caldav_client;
 #[cfg(feature = "ssr")]
 pub mod db;
 #[cfg(feature = "ssr")]
+pub mod google_api;
 pub mod google_oauth;
 #[cfg(feature = "ssr")]
 pub mod mobileconfig;

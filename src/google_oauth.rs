@@ -26,13 +26,22 @@ const AUTHORIZE: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const TOKEN: &str = "https://oauth2.googleapis.com/token";
 const USERINFO: &str = "https://www.googleapis.com/oauth2/v3/userinfo";
 
-/// What the bridge needs, plus the two that name the account.
+/// What the bridge needs, what the picker needs, plus the two that name the
+/// account.
 ///
 /// `calendar.events` rather than `calendar`: it is sensitive, which is the
 /// free verification tier, while `calendar` is restricted and drags in a paid
 /// security assessment. `calendar.app.created` sounds narrower still and is
 /// also restricted -- see `notion/calendar-sync.md` in market-research.
-const SCOPES: &str = "openid email https://www.googleapis.com/auth/calendar.events";
+///
+/// `calendar.calendarlist.readonly` is here because `calendar.events` does
+/// not grant it: `calendarList` answered 403 to a token carrying only the
+/// events scope, while the events endpoint answered 200 with that same
+/// token. Measured, not assumed. It is also sensitive, so the picker costs a
+/// line on the consent screen rather than a tier of review.
+const SCOPES: &str = "openid email \
+https://www.googleapis.com/auth/calendar.events \
+https://www.googleapis.com/auth/calendar.calendarlist.readonly";
 
 #[derive(Clone)]
 pub struct GoogleOauth {
@@ -70,6 +79,15 @@ impl GoogleOauth {
                 .build()
                 .expect("reqwest client builds"),
         }
+    }
+
+    /// The client secret, for the one caller that has to refresh outside
+    /// this type: the portal mints an access token to list calendars.
+    ///
+    /// Named rather than made `pub`, so the field stays unreachable by
+    /// accident and every use of it is one that had to say so.
+    pub fn refresh_secret(&self) -> &str {
+        &self.client_secret
     }
 
     pub fn authorize_url(&self, state: &str) -> String {

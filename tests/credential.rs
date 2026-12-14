@@ -218,11 +218,11 @@ async fn a_notion_flow_can_only_be_finished_once() {
     let db = db().await;
     let id = db.upsert_account(&sub(), "a@example.com").await.unwrap();
     let state = caldav_portal::oidc::random_token();
-    db.start_notion_flow(&state, id, "add").await.unwrap();
+    db.start_notion_flow(&state, id, "add", None).await.unwrap();
 
     assert_eq!(
         db.finish_notion_flow(&state).await.unwrap(),
-        Some((id, "add".to_string()))
+        Some((id, "add".to_string(), None))
     );
     assert_eq!(
         db.finish_notion_flow(&state).await.unwrap(),
@@ -436,16 +436,18 @@ async fn a_reconnect_flow_is_remembered_as_one() {
 
     let add = caldav_portal::oidc::random_token();
     let again = caldav_portal::oidc::random_token();
-    db.start_notion_flow(&add, id, "add").await.unwrap();
-    db.start_notion_flow(&again, id, "reconnect").await.unwrap();
+    db.start_notion_flow(&add, id, "add", None).await.unwrap();
+    db.start_notion_flow(&again, id, "reconnect", None)
+        .await
+        .unwrap();
 
     assert_eq!(
         db.finish_notion_flow(&add).await.unwrap(),
-        Some((id, "add".to_string()))
+        Some((id, "add".to_string(), None))
     );
     assert_eq!(
         db.finish_notion_flow(&again).await.unwrap(),
-        Some((id, "reconnect".to_string())),
+        Some((id, "reconnect".to_string(), None)),
         "the callback has to know which button was pressed"
     );
 }
