@@ -221,7 +221,7 @@ fn Feature(
 pub fn Privacy() -> impl IntoView {
     view! {
         <Prose title="Privacy Policy">
-            <Muted>"Last updated: 2026-11-27"</Muted>
+            <Muted>"Last updated: 2026-12-14"</Muted>
             <p>
                 "NotionCal (\"the Service\") turns a Notion database into a CalDAV feed and a
                  browser calendar view. This page explains what data we collect and how we
@@ -242,9 +242,25 @@ pub fn Privacy() -> impl IntoView {
                  granted access to."
             </p>
             <p>
+                // Added when Google became a destination, and it is the
+                // paragraph Google's verification reads first. It has to
+                // name what is stored, what is not, and why -- "we access
+                // your calendar" is not a disclosure.
+                <b>"Google Calendar access: "</b>
+                "when you connect a Google account, we store the OAuth refresh token Google
+                 issues us, your Google account id and email address, and the id and name of
+                 each calendar you choose to sync. We store the refresh token and not an
+                 access token: access tokens last an hour, so a stored one would be wrong
+                 more often than right. We read your calendar list only to let you pick a
+                 calendar, and we read and write events only in the calendars you picked.
+                 We never read or write any other calendar in your account, and we never
+                 delete a Google calendar."
+            </p>
+            <p>
                 <b>"Calendar configuration: "</b>
-                "for each Notion page you choose to sync, we store its page id, the calendar
-                 path created for it, and a display name."
+                "for each Notion database you choose to sync, we store its id, the calendar
+                 it is connected to, and a display name. For a calendar on our own server we
+                 also store the path we created for it."
             </p>
             <p>
                 // The only paragraph in this policy that is not the original
@@ -286,17 +302,36 @@ pub fn Privacy() -> impl IntoView {
 
             <Heading text="How we use it"/>
             <p class="text-ink-48">
-                "Solely to operate the Service: fetching events from your Notion database,
-                 converting them to CalDAV/iCalendar format, and keeping them in sync via
+                "Solely to operate the Service: carrying events between the Notion database
+                 you chose and the calendar you connected it to, in both directions, by
                  periodic polling."
+            </p>
+            <p class="text-ink-48">
+                // Google requires this disclosure verbatim in substance for
+                // any app using a sensitive scope. It is also simply true,
+                // which is the only reason it is safe to write down.
+                "Our use of information received from Google APIs adheres to the "
+                <a
+                    href="https://developers.google.com/terms/api-services-user-data-policy"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="text-action no-underline"
+                >
+                    "Google API Services User Data Policy"
+                </a>
+                ", including the Limited Use requirements. We do not use Google Calendar
+                 data to train generalised artificial intelligence or machine learning
+                 models, we do not transfer it to others except as needed to provide the
+                 Service, and we do not use it for advertising."
             </p>
 
             <Heading text="Where it's stored"/>
             <p class="text-ink-48">
                 "All data lives in a private PostgreSQL database we operate, not exposed to
                  the public internet, reachable only by the Service itself. We do not use
-                 third-party data processors beyond Notion's own API (needed to read/write
-                 your workspace) and the infrastructure hosting our servers."
+                 third-party data processors beyond the provider APIs the Service exists to
+                 talk to — Notion's, and Google's when you connect a Google account — and
+                 the infrastructure hosting our servers."
             </p>
 
             <Heading text="Your controls"/>
@@ -304,6 +339,20 @@ pub fn Privacy() -> impl IntoView {
                 "You can revoke the Service's access at any time from Notion's own
                  \"Connections\" settings in your workspace — this immediately invalidates the
                  access token we hold."
+            </p>
+            <p class="text-ink-48">
+                "The same applies to Google: revoking this app at "
+                <a
+                    href="https://myaccount.google.com/permissions"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="text-action no-underline"
+                >
+                    "myaccount.google.com/permissions"
+                </a>
+                " invalidates the refresh token we hold, and the Service stops reading or
+                 writing your calendar. Disconnecting a calendar inside the Service stops
+                 the sync and leaves everything in Google exactly as it stands."
             </p>
             <p class="text-ink-48">
                 "To delete your account and all associated data (connections, calendars,
