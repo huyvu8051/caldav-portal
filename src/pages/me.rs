@@ -7,40 +7,60 @@ use leptos_router::components::A;
 use leptos_router::hooks::use_query_map;
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct CalendarLink {
-    pub id: i64,
-    /// The Notion database's title, which is the row's heading.
+/// Where one Notion database's events are carried to.
+///
+/// A list, not a field: since the destination moved out of `calendar_link`
+/// and into `sync_pair`, one database can feed a CalDAV collection and a
+/// Google calendar at the same time. The page has to be able to say so.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Destination {
+    /// Which provider, in the words the sections use.
+    pub provider: String,
+    /// The calendar's name there.
     pub name: String,
-    /// The collection path, for a CalDAV link. Joined with the server origin
-    /// for display, because a client that cannot discover needs the whole
-    /// URL. Empty for a Google link, which has no URL to hand anyone.
-    pub uri: String,
-    /// `true` when this writes into a Google calendar.
-    ///
-    /// A flag rather than an enum because this struct crosses the server
-    /// function boundary and the view only branches on it; the database
-    /// already refuses a destination that is neither.
-    pub is_google: bool,
-    /// The destination calendar's name, as the portal has it cached.
-    ///
-    /// Read from `resource.display_name`, not from the provider. This used to
-    /// be the calendar id, and the view turned it into a name using the list
-    /// the Google picker had loaded -- so a link row could not be drawn until
-    /// Google answered, and the page hung on a spinner when it did not. The
-    /// id itself was never showable: for a secondary calendar it reads
-    /// `c_8e1f...@group.calendar.google.com`, and for the primary one it is
-    /// the account's own email, which rendered as
-    /// "Google · you@gmail.com · you@gmail.com" and looked like a bug.
-    pub target_name: String,
-    /// Where this calendar lives in Notion.
+}
+
+/// One Notion database the portal syncs out of.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct NotionDatabase {
+    /// The id as stored, dashes and all, because that is the form Notion's
+    /// own API and error messages use -- stripping them to match the URL
+    /// would make it unsearchable in the place it is needed.
+    pub database_id: String,
+    pub name: String,
     pub notion_url: String,
-    /// The Notion database id as stored, not as a URL.
-    pub notion_database_id: String,
-    /// Which Notion grant this syncs through.
-    pub notion_connection_id: i64,
-    /// The workspace that grant was given in.
-    pub notion_workspace_name: String,
+    /// The workspace the grant was given in. "Connection 2" answers no
+    /// question anybody has; the workspace answers the one they do.
+    pub workspace: String,
+    pub connection_id: i64,
+    pub destinations: Vec<Destination>,
+}
+
+/// One calendar, on either calendar provider, and what fills it.
+///
+/// The same shape serves the CalDAV section and the Google one. They differ
+/// in two things -- whether there is a URL to hand out, and what disconnecting
+/// destroys -- and both are carried on the row rather than split into two
+/// types that would then drift.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct CalendarRow {
+    /// The pair filling this calendar. `None` means nothing syncs here yet,
+    /// which is a state the CalDAV side can reach: the portal creates the
+    /// collection, so it can outlive the pair that asked for it.
+    pub pair_id: Option<i64>,
+    pub name: String,
+    /// The collection path. Empty for Google, which has no URL anyone can
+    /// paste into a calendar client -- the calendar is already in their
+    /// account.
+    pub uri: String,
+    /// `true` for a calendar on our own CalDAV server. Decides whether
+    /// disconnecting deletes a collection or merely stops writing to
+    /// somebody else's calendar, which is the difference the confirmation
+    /// has to state.
+    pub caldav: bool,
+    /// The Notion database feeding it. Empty when `pair_id` is `None`.
+    pub source_name: String,
+    pub source_notion_url: String,
 }
 
 /// One Google calendar, as the picker needs it.
@@ -94,7 +114,17 @@ pub struct Credentials {
     /// connected-then-revoked need different words on the page, and a flat
     /// pair of fields made that distinction a convention instead of a type.
     pub google: Option<GoogleAccount>,
-    pub links: Vec<CalendarLink>,
+    /// The Notion databases, each with every destination it feeds.
+    pub notion: Vec<NotionDatabase>,
+    /// The calendars on our own CalDAV server.
+    pub caldav: Vec<CalendarRow>,
+    /// The Google calendars something already syncs into.
+    ///
+    /// Only the linked ones, and from the database rather than from Google.
+    /// The rest arrive separately, from `my_google_calendars`, because that
+    /// is a call to Google and this page is not going to wait on one to
+    /// draw a row it already knows the answer for.
+    pub google_linked: Vec<CalendarRow>,
     /// Where to open the web calendar with the server and username already
     /// filled, if one is deployed. Empty means no button.
     ///
@@ -148,6 +178,7 @@ pub async fn my_credentials() -> Result<Option<Credentials>, ServerFnError> {
             .password(u)
             .await
             .map_err(|e| ServerFnError::new(format!("could not read the credential: {e}")))?;
+        let portfolio = portfolio(&server, account_id).await?;
         return Ok(Some(Credentials {
             email: account.email,
             server: server.caldav_public_url.clone(),
@@ -160,7 +191,9 @@ pub async fn my_credentials() -> Result<Option<Credentials>, ServerFnError> {
             password,
             notion_broken: notion_broken(&server, account_id).await?,
             google: google_state(&server, account_id).await?,
-            links: links(&server, account_id).await?,
+            notion: portfolio.0,
+            caldav: portfolio.1,
+            google_linked: portfolio.2,
             plan: plan_line(&level),
             plan_over: !level.has_room(),
             can_subscribe: level.can_subscribe(),
@@ -200,6 +233,7 @@ pub async fn my_credentials() -> Result<Option<Credentials>, ServerFnError> {
             .password(&u)
             .await
             .map_err(|e| ServerFnError::new(format!("could not read the credential: {e}")))?;
+        let portfolio = portfolio(&server, account_id).await?;
         return Ok(Some(Credentials {
             email: again.email,
             server: server.caldav_public_url.clone(),
@@ -212,7 +246,9 @@ pub async fn my_credentials() -> Result<Option<Credentials>, ServerFnError> {
             password,
             notion_broken: notion_broken(&server, account_id).await?,
             google: google_state(&server, account_id).await?,
-            links: links(&server, account_id).await?,
+            notion: portfolio.0,
+            caldav: portfolio.1,
+            google_linked: portfolio.2,
             plan: plan_line(&level),
             plan_over: !level.has_room(),
             can_subscribe: level.can_subscribe(),
@@ -239,6 +275,7 @@ pub async fn my_credentials() -> Result<Option<Credentials>, ServerFnError> {
         Err(e) => return Err(ServerFnError::new(format!("provisioning failed: {e}"))),
     }
 
+    let portfolio = portfolio(&server, account_id).await?;
     Ok(Some(Credentials {
         email: account.email,
         server: server.caldav_public_url.clone(),
@@ -251,7 +288,9 @@ pub async fn my_credentials() -> Result<Option<Credentials>, ServerFnError> {
         password,
         notion_broken: notion_broken(&server, account_id).await?,
         google: google_state(&server, account_id).await?,
-        links: links(&server, account_id).await?,
+        notion: portfolio.0,
+        caldav: portfolio.1,
+        google_linked: portfolio.2,
         plan: plan_line(&level),
         plan_over: !level.has_room(),
         can_subscribe: level.can_subscribe(),
@@ -362,41 +401,121 @@ fn plan_line(level: &crate::billing::AccessLevel) -> String {
     }
 }
 
-/// The calendars this account has linked.
+/// Everything this account has connected, arranged by provider.
 ///
-/// One query, and no provider call. Both ends are named out of `resource`.
+/// Returns the Notion databases, the CalDAV calendars, and the linked Google
+/// calendars, in that order. One pair contributes to two of the three: the
+/// database says where its events go, the calendar says where they come
+/// from. That duplication is the page -- it is what lets somebody look up a
+/// sync from either end, which a flat list of links could not do.
+///
+/// No provider call. Both ends of every pair are named out of `resource`.
 #[cfg(feature = "ssr")]
-async fn links(
+async fn portfolio(
     server: &crate::state::ServerState,
     account_id: i64,
-) -> Result<Vec<CalendarLink>, ServerFnError> {
-    let rows = server
+) -> Result<(Vec<NotionDatabase>, Vec<CalendarRow>, Vec<CalendarRow>), ServerFnError> {
+    use crate::db::Kind;
+
+    let pairs = server
         .db
         .pairs(account_id)
         .await
         .map_err(|e| ServerFnError::new(format!("could not list links: {e}")))?;
-    Ok(rows
+    // The CalDAV section lists resources, not pair targets. They are almost
+    // always the same set -- and the exception is worth showing rather than
+    // hiding: a collection the portal created whose pair was removed is a
+    // calendar sitting on the server with nothing filling it, and a section
+    // built from pairs would render it as absent while a client still saw
+    // it.
+    let collections = server
+        .db
+        .resources(account_id, Kind::CaldavCalendar)
+        .await
+        .map_err(|e| ServerFnError::new(format!("could not list calendars: {e}")))?;
+
+    let mut databases: Vec<NotionDatabase> = Vec::new();
+    let mut google: Vec<CalendarRow> = Vec::new();
+    let mut filled: std::collections::HashMap<String, (i64, String, String)> = Default::default();
+
+    for p in pairs {
+        // notion.so accepts the id with the dashes stripped, which is the
+        // form Notion's own links use.
+        let notion_url = format!(
+            "https://notion.so/{}",
+            p.source.external_id.replace('-', "")
+        );
+        let provider = match p.target.kind {
+            Kind::CaldavCalendar => "Your CalDAV server",
+            Kind::GoogleCalendar => "Google",
+            // A pair cannot target a database -- the composite foreign key
+            // refuses it -- so this is unreachable rather than a default.
+            Kind::NotionDatabase => continue,
+        };
+
+        match databases
+            .iter_mut()
+            .find(|d| d.database_id == p.source.external_id)
+        {
+            Some(d) => d.destinations.push(Destination {
+                provider: provider.into(),
+                name: p.target.display_name.clone(),
+            }),
+            None => databases.push(NotionDatabase {
+                database_id: p.source.external_id.clone(),
+                name: p.source.display_name.clone(),
+                notion_url: notion_url.clone(),
+                workspace: p.notion_workspace_name,
+                connection_id: p.notion_connection_id,
+                destinations: vec![Destination {
+                    provider: provider.into(),
+                    name: p.target.display_name.clone(),
+                }],
+            }),
+        }
+
+        match p.target.kind {
+            Kind::CaldavCalendar => {
+                filled.insert(
+                    p.target.external_id,
+                    (p.id, p.source.display_name, notion_url),
+                );
+            }
+            Kind::GoogleCalendar => google.push(CalendarRow {
+                pair_id: Some(p.id),
+                name: p.target.display_name,
+                uri: String::new(),
+                caldav: false,
+                source_name: p.source.display_name,
+                source_notion_url: notion_url,
+            }),
+            Kind::NotionDatabase => {}
+        }
+    }
+
+    let caldav = collections
         .into_iter()
-        .map(|p| CalendarLink {
-            id: p.id,
-            name: p.source.display_name,
-            is_google: p.target.kind == crate::db::Kind::GoogleCalendar,
-            uri: match p.target.kind {
-                crate::db::Kind::CaldavCalendar => p.target.external_id.clone(),
-                _ => String::new(),
+        .map(|c| match filled.remove(&c.external_id) {
+            Some((pair_id, source_name, source_notion_url)) => CalendarRow {
+                pair_id: Some(pair_id),
+                name: c.display_name,
+                uri: c.external_id,
+                caldav: true,
+                source_name,
+                source_notion_url,
             },
-            target_name: p.target.display_name,
-            // notion.so accepts the id with the dashes stripped, which is
-            // the form Notion's own links use.
-            notion_url: format!(
-                "https://notion.so/{}",
-                p.source.external_id.replace('-', "")
-            ),
-            notion_database_id: p.source.external_id,
-            notion_connection_id: p.notion_connection_id,
-            notion_workspace_name: p.notion_workspace_name,
+            None => CalendarRow {
+                pair_id: None,
+                name: c.display_name,
+                uri: c.external_id,
+                caldav: true,
+                source_name: String::new(),
+                source_notion_url: String::new(),
+            },
         })
-        .collect())
+        .collect();
+
+    Ok((databases, caldav, google))
 }
 
 /// The connected Google account and whether its grant was refused.
@@ -413,7 +532,13 @@ async fn google_state(
         .map(|(email, broken)| GoogleAccount { email, broken }))
 }
 
-/// The Google calendars this account can sync into.
+/// The Google calendars that are not syncing yet.
+///
+/// Only the free ones. A calendar already linked is listed in the Google
+/// section from the database, with the database feeding it and a way to
+/// disconnect -- offering it again here would be the same calendar twice,
+/// and picking the second copy failed on a unique index with a message that
+/// read as a bug.
 ///
 /// Empty for an account with no Google connection, and for one whose grant
 /// has been refused -- in both cases the page offers connecting rather than
@@ -475,8 +600,19 @@ pub async fn my_google_calendars() -> Result<Vec<GoogleCalendar>, ServerFnError>
         )
         .await;
 
+    let taken: std::collections::HashSet<String> = server
+        .db
+        .pairs(account_id)
+        .await
+        .map_err(|e| ServerFnError::new(format!("could not list links: {e}")))?
+        .into_iter()
+        .filter(|p| p.target.kind == crate::db::Kind::GoogleCalendar)
+        .map(|p| p.target.external_id)
+        .collect();
+
     Ok(listed
         .into_iter()
+        .filter(|c| !taken.contains(&c.id))
         .map(|c| GoogleCalendar {
             id: c.id.clone(),
             connect_href: format!(
@@ -539,6 +675,7 @@ pub async fn rotate_password() -> Result<Credentials, ServerFnError> {
         .await
         .map_err(ServerFnError::new)?;
 
+    let portfolio = portfolio(&server, account_id).await?;
     Ok(Credentials {
         email: account.email,
         server: server.caldav_public_url.clone(),
@@ -551,7 +688,9 @@ pub async fn rotate_password() -> Result<Credentials, ServerFnError> {
         password,
         notion_broken: notion_broken(&server, account_id).await?,
         google: google_state(&server, account_id).await?,
-        links: links(&server, account_id).await?,
+        notion: portfolio.0,
+        caldav: portfolio.1,
+        google_linked: portfolio.2,
         plan: plan_line(&level),
         plan_over: !level.has_room(),
         can_subscribe: level.can_subscribe(),
@@ -625,6 +764,7 @@ pub async fn unlink(link_id: i64) -> Result<Credentials, ServerFnError> {
     let level = crate::billing::access_for(&server, &account)
         .await
         .map_err(ServerFnError::new)?;
+    let portfolio = portfolio(&server, account_id).await?;
     Ok(Credentials {
         email: account.email,
         server: server.caldav_public_url.clone(),
@@ -637,7 +777,9 @@ pub async fn unlink(link_id: i64) -> Result<Credentials, ServerFnError> {
         password,
         notion_broken: notion_broken(&server, account_id).await?,
         google: google_state(&server, account_id).await?,
-        links: links(&server, account_id).await?,
+        notion: portfolio.0,
+        caldav: portfolio.1,
+        google_linked: portfolio.2,
         plan: plan_line(&level),
         plan_over: !level.has_room(),
         can_subscribe: level.can_subscribe(),
@@ -998,7 +1140,7 @@ fn CredentialCard(
         </Show>
 
         <div class="flex items-baseline justify-between mt-10 mb-2">
-            <h2 class="text-tagline font-semibold">"Calendars"</h2>
+            <h2 class="text-tagline font-semibold">"Connected"</h2>
             // Next to the calendars, not in the footer: it is about these,
             // and somebody looking for it has just looked at one of them.
             <A href="/sync" attr:data-testid="sync-log"
@@ -1010,6 +1152,7 @@ fn CredentialCard(
         // last good Credentials and drops the Err, so the row stayed put and
         // the button read as dead. The calendar server answering 405 looked
         // exactly like a missed tap.
+        //
         // Inline, not `ErrorBox`: that one is the whole-page "Something went
         // wrong" with a way back, and the page is fine -- one row's button
         // is not.
@@ -1028,18 +1171,48 @@ fn CredentialCard(
                 }}
             </div>
         </Show>
-        <LinkList
-            disconnect=disconnect
-            links=Signal::derive(move || credentials.get().links)
+
+        // Three sections, one per provider, because that is what the account
+        // actually holds: resources on each side and the pairs between them.
+        //
+        // A pair appears twice -- under its database as "goes to", under its
+        // calendar as "comes from". That is deliberate. The old page was one
+        // flat list of links, which could answer "what did I connect" and
+        // neither "where does this database end up" nor "what is filling
+        // this calendar". Those are the two questions people actually arrive
+        // with, and they are asked from opposite ends.
+        <NotionSection databases=Signal::derive(move || credentials.get().notion)/>
+
+        <CalendarSection
+            title="Your CalDAV server"
+            testid="section-caldav"
+            empty="No calendars here yet."
+            rows=Signal::derive(move || credentials.get().caldav)
             base=Signal::derive(move || credentials.get().server)
-            // Unused distinction now: connecting *is* adding. Kept as a
-            // signal only so the empty-state wording can differ.
-            // Only changes the empty-state wording: connecting is adding,
-            // so the button goes to the same place either way.
-            needs_notion=Signal::derive(move || credentials.get().links.is_empty())
-            google=Signal::derive(move || credentials.get().google)
+            disconnect=disconnect
         />
 
+        // Straight to Notion. There is no page to pick and no screen in
+        // between: Notion duplicates the calendar database during consent,
+        // and the calendar exists by the time the browser comes back.
+        //
+        // In the CalDAV section because that is what it makes. Picking a
+        // Google calendar is the same round trip with a destination chosen
+        // first, and it lives under Google for the same reason.
+        <ServerLink
+            href="/notion/connect"
+            label="Add a calendar"
+            testid="add-calendar"
+            button=true
+            class="w-full h-12 mb-8 inline-flex items-center justify-center rounded-full
+                   bg-action text-canvas text-body font-semibold no-underline"
+        />
+
+        <GoogleSection
+            account=Signal::derive(move || credentials.get().google)
+            linked=Signal::derive(move || credentials.get().google_linked)
+            disconnect=disconnect
+        />
 
         <div class="mt-8">
             <ServerLink
@@ -1052,339 +1225,347 @@ fn CredentialCard(
     }
 }
 
+/// The Notion databases, each with every destination it feeds.
+///
+/// Read-only. Disconnecting lives on the calendar rows, next to the thing
+/// that is destroyed -- a CalDAV collection and the events in it. Putting
+/// the same destructive button on both ends of one pair would mean two ways
+/// to do one irreversible thing, and the one here would be the one furthest
+/// from the consequence.
 #[component]
-fn LinkList(
-    disconnect: Action<i64, Result<Credentials, ServerFnError>>,
-    #[prop(into)] links: Signal<Vec<CalendarLink>>,
-    /// The CalDAV origin, so each row can show a URL rather than a path. A
-    /// path is not something anyone can paste into a calendar client.
-    #[prop(into)]
-    base: Signal<String>,
-    /// `true` when no healthy Notion connection exists, so the one button on
-    /// this page has to go through connecting first.
-    #[prop(into)]
-    needs_notion: Signal<bool>,
-    /// The Google account, if the deployment has Google at all and somebody
-    /// has connected one.
-    #[prop(into)]
-    google: Signal<Option<GoogleAccount>>,
-) -> impl IntoView {
-    // The picker's list, and only the picker's. The link rows used to read
-    // it too, to turn a calendar id into a name -- which meant a row could
-    // not be drawn until Google answered, and on a slow or revoked grant the
-    // whole list sat behind a spinner. The name is stored now.
-    let calendars = Resource::new(|| (), |_| my_google_calendars());
+fn NotionSection(#[prop(into)] databases: Signal<Vec<NotionDatabase>>) -> impl IntoView {
     view! {
-        <Show
-            when=move || !links.get().is_empty()
-            fallback=move || view! {
-                <p class="text-body text-ink-48 mb-4">
-                    {move || if needs_notion.get() {
-                        "No calendars yet. Connect Notion to get started."
-                    } else {
-                        "No calendars yet. Add one and Notion will create the database."
-                    }}
-                </p>
-            }
-        >
-            <div class="rounded-lg bg-canvas border border-hairline divide-y divide-divider-soft mb-4">
-                <For each=move || links.get() key=|l| l.id let:l>
-                    {
-                        // The full URL, for clients that cannot walk
-                        // /.well-known/caldav to the calendar home and have
-                        // to be handed the collection itself. Which is
-                        // exactly the kind of thing nobody retypes by hand.
-                        let uri = l.uri.clone();
-                        let url = Signal::derive(move || {
-                            format!("{}{}", base.get().trim_end_matches('/'), uri)
-                        });
-                        // A Google link has no URL anyone can paste into a
-                        // calendar client -- the calendar already lives in
-                        // their Google account. Showing an empty CopyRow
-                        // would offer a copy button for nothing.
-                        let is_google = l.is_google;
-                        let target_name = l.target_name.clone();
-                        let notion = l.notion_url.clone();
-                        let has_notion = !notion.is_empty();
-                        let id = l.id;
-                        // The ids, because the names can be identical. Two
-                        // calendars duplicated from one Notion template
-                        // inherit that template's title, and until the name
-                        // is disambiguated at creation the list shows the
-                        // same word twice with nothing to choose between.
-                        //
-                        // Database id in full, dashes and all, because that
-                        // is the form Notion's own API and error messages
-                        // use -- stripping them to match the URL would make
-                        // it unsearchable in the place it is needed.
-                        let db_id = l.notion_database_id.clone();
-                        let conn_id = l.notion_connection_id;
-                        let workspace = l.notion_workspace_name.clone();
-                        // Per row, not per list: confirming one calendar
-                        // must not arm the button on every other one.
-                        let confirming = RwSignal::new(false);
-                        view! {
-                            <div>
-                                <Show
-                                    when=move || !is_google
-                                    fallback={
-                                        let name = l.name.clone();
-                                        let target_name = target_name.clone();
-                                        move || view! {
-                                            <div class="px-4 py-3" data-testid="link-google">
-                                                <p class="text-body">{name.clone()}</p>
-                                                <p class="text-caption text-ink-48">
-                                                    "Syncs into Google · "
-                                                    {target_name.clone()}
-                                                </p>
-                                            </div>
-                                        }
-                                    }
-                                >
-                                    <CopyRow label=l.name.clone() value=url testid="link-url"/>
-                                </Show>
-                                <dl
-                                    data-testid="link-meta"
-                                    class="px-4 pb-2 -mt-1 text-caption text-ink-48
-                                           grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5"
-                                >
-                                    // Workspace first, and named. "Connection
-                                    // 2" is a number with no referent; the
-                                    // workspace is what makes it obvious why
-                                    // two calendars share one grant, and what
-                                    // revoking it in Notion would cost.
-                                    <dt>"Workspace"</dt>
-                                    <dd>
-                                        {workspace.clone()}
-                                        <span class="text-ink-48">
-                                            {format!(" (connection {conn_id})")}
-                                        </span>
-                                    </dd>
-                                    <Show when={
-                                        let has = !db_id.is_empty();
-                                        move || has
-                                    }>
+        <section class="mb-8" data-testid="section-notion">
+            <h3 class="text-caption font-semibold text-ink-48 mb-2">"Notion"</h3>
+            <Show
+                when=move || !databases.get().is_empty()
+                fallback=|| view! {
+                    <p class="text-caption text-ink-48">
+                        "No databases connected yet."
+                    </p>
+                }
+            >
+                <div class="rounded-lg bg-canvas border border-hairline
+                            divide-y divide-divider-soft">
+                    <For
+                        each=move || databases.get()
+                        key=|d| d.database_id.clone()
+                        let:d
+                    >
+                        {
+                            let notion = d.notion_url.clone();
+                            let destinations = d.destinations.clone();
+                            view! {
+                                <div class="px-4 py-3" data-testid="notion-database">
+                                    <p class="text-body">{d.name.clone()}</p>
+                                    // The arrow is the whole row. A database
+                                    // with two destinations now renders as
+                                    // one entry with two lines, which the old
+                                    // flat list could only show as two
+                                    // unrelated calendars that happened to
+                                    // share a name.
+                                    <ul class="mt-0.5">
+                                        {destinations.into_iter().map(|t| view! {
+                                            <li class="text-caption text-ink-48">
+                                                "→ " {t.provider} " · " {t.name}
+                                            </li>
+                                        }).collect_view()}
+                                    </ul>
+                                    <dl
+                                        data-testid="notion-meta"
+                                        class="mt-2 text-caption text-ink-48
+                                               grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5"
+                                    >
+                                        <dt>"Workspace"</dt>
+                                        <dd>
+                                            {d.workspace.clone()}
+                                            <span class="text-ink-48">
+                                                {format!(" (connection {})", d.connection_id)}
+                                            </span>
+                                        </dd>
                                         <dt>"Database"</dt>
                                         // break-all: a Notion id is 36
-                                        // characters and the column is
-                                        // capped at 430px, so it has to be
-                                        // allowed to wrap mid-string or it
-                                        // pushes the page sideways.
-                                        <dd class="break-all font-mono">{db_id.clone()}</dd>
-                                    </Show>
-                                    <dt>"Link"</dt>
-                                    <dd class="tabular-nums">{id}</dd>
-                                </dl>
-                                <Show when=move || has_notion>
+                                        // characters and the column is capped
+                                        // at 430px, so it has to be allowed to
+                                        // wrap mid-string or it pushes the
+                                        // page sideways.
+                                        <dd class="break-all font-mono">
+                                            {d.database_id.clone()}
+                                        </dd>
+                                    </dl>
                                     // Opens in Notion. `rel="external"` is not
                                     // needed -- the router only intercepts
                                     // same-origin anchors -- but target and rel
                                     // are: without `noopener` the opened page
                                     // gets a handle back to this one.
                                     <a
-                                        href=notion.clone()
+                                        href=notion
                                         target="_blank"
                                         rel="noopener noreferrer"
                                         data-testid="open-in-notion"
-                                        class="px-4 pb-3 -mt-1 inline-flex items-center gap-1
+                                        class="mt-1 inline-flex items-center gap-1
                                                text-caption text-action no-underline h-11"
                                     >
                                         <span class="material-symbols-outlined text-[16px]"
                                               aria-hidden="true">"open_in_new"</span>
                                         "Open in Notion"
                                     </a>
-                                </Show>
-                                // Disconnect, in two steps.
-                                //
-                                // It deletes the calendar and every event in
-                                // it, and caldav-rs has no undo -- the row and
-                                // the collection both go. One stray tap on a
-                                // phone is not a decision.
-                                //
-                                // In-page rather than `window.confirm`: that
-                                // blocks the event loop, cannot be styled to
-                                // say which calendar is going, and cannot be
-                                // exercised by anything driving the browser.
-                                //
-                                // Still quiet in the first step. The scary
-                                // wording belongs on the step that does the
-                                // thing, not on the one that asks.
-                                <Show
-                                    when=move || confirming.get()
-                                    fallback=move || view! {
-                                        <button
-                                            type="button"
-                                            data-testid="unlink"
-                                            on:click=move |_| confirming.set(true)
-                                            class="px-4 pb-3 -mt-1 inline-flex items-center gap-1
-                                                   text-caption text-ink-48 bg-transparent
-                                                   border-0 h-11 cursor-pointer"
-                                        >
-                                            <span class="material-symbols-outlined text-[16px]"
-                                                  aria-hidden="true">"link_off"</span>
-                                            "Disconnect"
-                                        </button>
-                                    }
-                                >
-                                    <div data-testid="unlink-confirm" class="px-4 pb-3 -mt-1">
-                                        // Says what goes and what stays. "Are
-                                        // you sure?" asks a question the
-                                        // reader cannot answer.
-                                        <p class="text-caption text-ink mb-2">
-                                            "Remove this calendar and the events in it? \
-                                             The Notion database is not touched."
-                                        </p>
-                                        <div class="flex gap-2">
-                                            <button
-                                                type="button"
-                                                data-testid="unlink-yes"
-                                                disabled=move || disconnect.pending().get()
-                                                on:click=move |_| {
-                                                    disconnect.dispatch(id);
-                                                }
-                                                // No red. `lib.rs` sets one
-                                                // accent and says it is
-                                                // non-negotiable, so a
-                                                // destructive colour would be
-                                                // a second one. The weight is
-                                                // carried by the wording and
-                                                // by making this the step you
-                                                // have to arrive at.
-                                                class="h-11 px-4 inline-flex items-center
-                                                       justify-center rounded-full border
-                                                       border-hairline bg-canvas text-caption
-                                                       text-action cursor-pointer
-                                                       disabled:opacity-50"
-                                            >
-                                                {move || if disconnect.pending().get() {
-                                                    "Removing…"
-                                                } else {
-                                                    "Remove calendar"
-                                                }}
-                                            </button>
-                                            <button
-                                                type="button"
-                                                data-testid="unlink-no"
-                                                on:click=move |_| confirming.set(false)
-                                                class="h-11 px-4 inline-flex items-center
-                                                       justify-center rounded-full
-                                                       bg-transparent border-0 text-caption
-                                                       text-action cursor-pointer"
-                                            >
-                                                "Cancel"
-                                            </button>
-                                        </div>
-                                    </div>
-                                </Show>
-                            </div>
+                                </div>
+                            }
                         }
-                    }
-                </For>
-            </div>
-        </Show>
-        // Straight to Notion. There is no page to pick and no screen in
-        // between: Notion duplicates the calendar database during consent,
-        // and the calendar exists by the time the browser comes back.
-        <ServerLink
-            href="/notion/connect"
-            label="Add a calendar"
-            testid="add-calendar"
-            button=true
-            class="w-full h-12 inline-flex items-center justify-center rounded-full
-                   bg-action text-canvas text-body font-semibold no-underline"
-        />
-        {move || google_row(google.get(), calendars)}
+                    </For>
+                </div>
+            </Show>
+        </section>
     }
 }
 
-/// The list of Google calendars, each one a way to start a link.
+/// One provider's calendars, each saying what fills it.
 ///
-/// Picking happens *before* Notion rather than after. Notion duplicates the
-/// calendar database during consent, so by the time the browser returns there
-/// is a database and nothing left to choose -- the Google calendar is the one
-/// decision that has to be made first, and it rides through the round trip in
-/// `notion_flow`.
-///
-/// A calendar already linked is still listed. Deciding otherwise would mean
-/// loading the links here to compare, and the claim is guarded by a unique
-/// index anyway: picking a taken one fails with a message instead of silently
-/// making a second link.
-fn google_picker(calendars: Resource<Result<Vec<GoogleCalendar>, ServerFnError>>) -> impl IntoView {
+/// Serves both calendar providers. They differ in whether there is a URL to
+/// hand out and in what disconnecting destroys, and the row carries both --
+/// two components would have had to be kept in step by hand.
+#[component]
+fn CalendarSection(
+    #[prop(into)] title: String,
+    #[prop(into)] testid: String,
+    /// Shown instead of the box when there is nothing in it. Worded per
+    /// section: "no calendars here" and "nothing to pick" are different
+    /// facts.
+    #[prop(into)]
+    empty: String,
+    #[prop(into)] rows: Signal<Vec<CalendarRow>>,
+    /// The CalDAV origin, so a row can show a URL rather than a path. A path
+    /// is not something anyone can paste into a calendar client.
+    #[prop(into)]
+    base: Signal<String>,
+    disconnect: Action<i64, Result<Credentials, ServerFnError>>,
+) -> impl IntoView {
     view! {
-            <Suspense fallback=|| view! { <p class="text-caption text-ink-48">"Loading calendars…"</p> }>
-                {move || Suspend::new(async move {
-                    match calendars.await {
-                        Err(e) => view! {
-                            <p class="text-caption text-danger">{format!("Could not read your calendars: {e}")}</p>
-                        }.into_any(),
-                        Ok(cs) if cs.is_empty() => view! {
-                            // Not an error: an account whose every calendar is
-                            // read-only has nothing to pick, and saying which is
-                            // kinder than an empty box.
-                            <p class="text-caption text-ink-48">
-                                "No calendars you can write to."
-                            </p>
-                        }.into_any(),
-                        Ok(cs) => view! {
-                            <p class="text-caption text-ink-48 mb-2">
-                                "Or add one into a Google calendar:"
-                            </p>
-                            <ul class="flex flex-col gap-2">
-                                {cs.into_iter().map(|c| {
-                                    let href = c.connect_href;
-                                    view! {
-                                        <li>
-    <ServerLink
-                                                href=href
-                                                testid="pick-google-calendar"
-                                                class="w-full h-11 px-4 inline-flex items-center justify-between gap-2
-                                                   rounded-xl border border-hairline no-underline
-                                                   hover:bg-canvas-subtle"
-                                            >
-                                                // The chevron, and the colour on
-                                                // the name, are what say "this is
-                                                // a button". Without them the row
-                                                // is a bordered box that happens
-                                                // to be a link, and somebody
-                                                // reads it as a list of calendars
-                                                // they already have.
-                                                <span class="text-body text-action truncate">{c.summary}</span>
-                                                <span class="inline-flex items-center gap-2 shrink-0">
-                                                    <Show when=move || c.primary>
-                                                        <span class="text-caption text-ink-48">"primary"</span>
-                                                    </Show>
-                                                    <span aria-hidden="true" class="text-ink-48">"\u{203a}"</span>
-                                                </span>
-                                            </ServerLink>
-                                        </li>
-                                    }
-                                }).collect_view()}
-                            </ul>
-                        }.into_any(),
+        <section class="mb-8" data-testid=testid>
+            <h3 class="text-caption font-semibold text-ink-48 mb-2">{title}</h3>
+            <Show
+                when=move || !rows.get().is_empty()
+                fallback={
+                    let empty = empty.clone();
+                    move || view! {
+                        <p class="text-caption text-ink-48">{empty.clone()}</p>
                     }
-                })}
-            </Suspense>
-        }
+                }
+            >
+                <div class="rounded-lg bg-canvas border border-hairline
+                            divide-y divide-divider-soft">
+                    <For
+                        each=move || rows.get()
+                        key=|r| (r.name.clone(), r.uri.clone())
+                        let:r
+                    >
+                        {
+                            let uri = r.uri.clone();
+                            let has_url = !uri.is_empty();
+                            let url = Signal::derive(move || {
+                                format!("{}{}", base.get().trim_end_matches('/'), uri)
+                            });
+                            let name = r.name.clone();
+                            let source = r.source_name.clone();
+                            let source_url = r.source_notion_url.clone();
+                            let caldav = r.caldav;
+                            let pair = r.pair_id;
+                            // Per row, not per list: confirming one calendar
+                            // must not arm the button on every other one.
+                            let confirming = RwSignal::new(false);
+                            view! {
+                                <div data-testid="calendar-row">
+                                    <Show
+                                        when=move || has_url
+                                        fallback={
+                                            let name = name.clone();
+                                            move || view! {
+                                                <p class="px-4 pt-3 text-body">
+                                                    {name.clone()}
+                                                </p>
+                                            }
+                                        }
+                                    >
+                                        <CopyRow
+                                            label=name.clone()
+                                            value=url
+                                            testid="calendar-url"
+                                        />
+                                    </Show>
+
+                                    // What fills it, which is the question
+                                    // this section exists to answer.
+                                    <Show
+                                        when={
+                                            let any = pair.is_some();
+                                            move || any
+                                        }
+                                        fallback=|| view! {
+                                            <p class="px-4 pt-1 text-caption text-ink-48">
+                                                "Nothing syncs here yet."
+                                            </p>
+                                        }
+                                    >
+                                        <p class="px-4 pt-1 text-caption text-ink-48">
+                                            "← Notion · "
+                                            <a
+                                                href=source_url.clone()
+                                                target="_blank"
+                                                rel="noopener noreferrer"
+                                                data-testid="open-source-in-notion"
+                                                class="text-action no-underline"
+                                            >
+                                                {source.clone()}
+                                            </a>
+                                        </p>
+                                    </Show>
+
+                                    // Disconnect, in two steps.
+                                    //
+                                    // On CalDAV it deletes the calendar and
+                                    // every event in it, and caldav-rs has no
+                                    // undo. One stray tap on a phone is not a
+                                    // decision.
+                                    //
+                                    // In-page rather than `window.confirm`:
+                                    // that blocks the whole tab and reads as a
+                                    // browser warning rather than as part of
+                                    // this page.
+                                    <Show when={
+                                        let any = pair.is_some();
+                                        move || any
+                                    }>
+                                        <Show
+                                            when=move || !confirming.get()
+                                            fallback=move || view! {
+                                                <div class="px-4 pb-3 pt-1">
+                                                    // Says what goes and what
+                                                    // stays. "Are you sure?"
+                                                    // asks a question the
+                                                    // reader cannot answer.
+                                                    <p class="text-caption text-ink mb-2">
+                                                        {if caldav {
+                                                            "Remove this calendar and the \
+                                                             events in it? The Notion \
+                                                             database is not touched."
+                                                        } else {
+                                                            "Stop syncing into this calendar? \
+                                                             Nothing in Google is deleted, and \
+                                                             the Notion database is not \
+                                                             touched."
+                                                        }}
+                                                    </p>
+                                                    <div class="flex gap-2">
+                                                        <button
+                                                            type="button"
+                                                            data-testid="unlink-yes"
+                                                            disabled=move || {
+                                                                disconnect.pending().get()
+                                                            }
+                                                            on:click=move |_| {
+                                                                if let Some(id) = pair {
+                                                                    disconnect.dispatch(id);
+                                                                }
+                                                            }
+                                                            // No red. `lib.rs`
+                                                            // sets one accent
+                                                            // and says it is
+                                                            // non-negotiable,
+                                                            // so a destructive
+                                                            // colour would be a
+                                                            // second one. The
+                                                            // weight is carried
+                                                            // by the wording and
+                                                            // by making this the
+                                                            // step you have to
+                                                            // arrive at.
+                                                            class="h-11 px-4 inline-flex
+                                                                   items-center justify-center
+                                                                   rounded-full border
+                                                                   border-hairline bg-canvas
+                                                                   text-caption text-action
+                                                                   cursor-pointer
+                                                                   disabled:opacity-50"
+                                                        >
+                                                            {move || {
+                                                                if disconnect.pending().get() {
+                                                                    "Removing…"
+                                                                } else if caldav {
+                                                                    "Remove calendar"
+                                                                } else {
+                                                                    "Stop syncing"
+                                                                }
+                                                            }}
+                                                        </button>
+                                                        <button
+                                                            type="button"
+                                                            data-testid="unlink-no"
+                                                            on:click=move |_| {
+                                                                confirming.set(false)
+                                                            }
+                                                            class="h-11 px-4 inline-flex
+                                                                   items-center justify-center
+                                                                   rounded-full bg-transparent
+                                                                   border-0 text-caption
+                                                                   text-action cursor-pointer"
+                                                        >
+                                                            "Cancel"
+                                                        </button>
+                                                    </div>
+                                                </div>
+                                            }
+                                        >
+                                            <button
+                                                type="button"
+                                                data-testid="unlink"
+                                                on:click=move |_| confirming.set(true)
+                                                class="px-4 pb-3 pt-1 inline-flex items-center
+                                                       gap-1 text-caption text-action
+                                                       bg-transparent border-0 cursor-pointer
+                                                       h-11"
+                                            >
+                                                <span class="material-symbols-outlined
+                                                             text-[16px]"
+                                                      aria-hidden="true">"link_off"</span>
+                                                "Disconnect"
+                                            </button>
+                                        </Show>
+                                    </Show>
+                                </div>
+                            }
+                        }
+                    </For>
+                </div>
+            </Show>
+        </section>
+    }
 }
 
-/// The Google account row.
+/// The Google section: the account, its linked calendars, and the free ones.
 ///
-/// Three states and not two. "Never connected" offers the connect; "connected"
-/// names the account, because somebody with two Gmail addresses cannot act on
-/// the word alone; "refused" says so and offers the repair, because a grant
-/// that has stopped is the failure this product is arranged against and
-/// saying nothing is how it wins -- the same argument `notion_broken` makes
-/// one screen up.
+/// Three states for the account and not two. "Never connected" offers the
+/// connect; "connected" names the account, because somebody with two Gmail
+/// addresses cannot act on the word alone; "refused" says so and offers the
+/// repair, because a grant that has stopped is the failure this product is
+/// arranged against and saying nothing is how it wins -- the same argument
+/// `notion_broken` makes one screen up.
 ///
 /// Reconnecting is the repair for the refused case *and* the way to switch
 /// accounts, so it is one link rather than two.
-fn google_row(
-    google: Option<GoogleAccount>,
-    calendars: Resource<Result<Vec<GoogleCalendar>, ServerFnError>>,
+#[component]
+fn GoogleSection(
+    #[prop(into)] account: Signal<Option<GoogleAccount>>,
+    #[prop(into)] linked: Signal<Vec<CalendarRow>>,
+    disconnect: Action<i64, Result<Credentials, ServerFnError>>,
 ) -> impl IntoView {
+    // Loaded only for the calendars that are *not* linked yet. The linked
+    // ones are already named in `linked`, out of the database -- which is
+    // the point of caching the name: no row on this page waits on Google.
+    let free = Resource::new(|| (), |_| my_google_calendars());
     view! {
-        <div class="mt-3">
-            {match google {
+        <div data-testid="section-google">
+            {move || match account.get() {
                 None => view! {
                     <ServerLink
                         href="/google/connect"
@@ -1396,6 +1577,7 @@ fn google_row(
                     />
                 }.into_any(),
                 Some(g) if g.broken => view! {
+                    <h3 class="text-caption font-semibold text-ink-48 mb-2">"Google"</h3>
                     <p class="text-caption text-danger mb-2">
                         "Google stopped accepting " {g.email.clone()}
                         ". Anything syncing to it has stopped."
@@ -1410,12 +1592,101 @@ fn google_row(
                     />
                 }.into_any(),
                 Some(g) => view! {
-                    <p class="text-caption text-ink-48 mb-2">
-                        "Google connected as " {g.email.clone()}
-                    </p>
-                    {google_picker(calendars)}
+                    <CalendarSection
+                        title=format!("Google · {}", g.email)
+                        testid="section-google-linked"
+                        empty="No calendars syncing into Google yet."
+                        rows=linked
+                        // Google calendars carry no URL, so the base is
+                        // never joined onto anything. Passed because the
+                        // section is shared.
+                        base=Signal::derive(String::new)
+                        disconnect=disconnect
+                    />
+                    {google_picker(free)}
                 }.into_any(),
             }}
         </div>
+    }
+}
+
+/// The Google calendars nothing syncs into yet, each one a way to start.
+///
+/// Picking happens *before* Notion rather than after. Notion duplicates the
+/// calendar database during consent, so by the time the browser returns there
+/// is a database and nothing left to choose -- the Google calendar is the one
+/// decision that has to be made first, and it rides through the round trip in
+/// `notion_flow`.
+///
+/// In its own `Suspense`, which is the reason this is still a separate
+/// server function: it is a call to Google, and nothing above it on the page
+/// should wait for one.
+fn google_picker(free: Resource<Result<Vec<GoogleCalendar>, ServerFnError>>) -> impl IntoView {
+    view! {
+        <Suspense fallback=|| view! {
+            <p class="text-caption text-ink-48">"Loading calendars…"</p>
+        }>
+            {move || Suspend::new(async move {
+                match free.await {
+                    Err(e) => view! {
+                        <p class="text-caption text-danger">
+                            {format!("Could not read your calendars: {e}")}
+                        </p>
+                    }.into_any(),
+                    Ok(cs) if cs.is_empty() => view! {
+                        // Not an error, and two different facts worth not
+                        // collapsing: every calendar is already syncing, or
+                        // every calendar is read-only. Either way there is
+                        // nothing to offer, and saying so is kinder than an
+                        // empty box.
+                        <p class="text-caption text-ink-48">
+                            "No other calendars you can write to."
+                        </p>
+                    }.into_any(),
+                    Ok(cs) => view! {
+                        <p class="text-caption text-ink-48 mb-2">
+                            "Or sync a database into another Google calendar:"
+                        </p>
+                        <ul class="flex flex-col gap-2">
+                            {cs.into_iter().map(|c| {
+                                let href = c.connect_href;
+                                view! {
+                                    <li>
+                                        <ServerLink
+                                            href=href
+                                            testid="pick-google-calendar"
+                                            class="w-full h-11 px-4 inline-flex items-center
+                                                   justify-between gap-2 rounded-xl
+                                                   border border-hairline no-underline
+                                                   hover:bg-canvas-subtle"
+                                        >
+                                            // The chevron, and the colour on
+                                            // the name, are what say "this is
+                                            // a button". Without them the row
+                                            // is a bordered box that happens
+                                            // to be a link, and somebody reads
+                                            // it as a list of calendars they
+                                            // already have.
+                                            <span class="text-body text-action truncate">
+                                                {c.summary}
+                                            </span>
+                                            <span class="inline-flex items-center gap-2 shrink-0">
+                                                <Show when=move || c.primary>
+                                                    <span class="text-caption text-ink-48">
+                                                        "primary"
+                                                    </span>
+                                                </Show>
+                                                <span aria-hidden="true"
+                                                      class="text-ink-48">"\u{203a}"</span>
+                                            </span>
+                                        </ServerLink>
+                                    </li>
+                                }
+                            }).collect_view()}
+                        </ul>
+                    }.into_any(),
+                }
+            })}
+        </Suspense>
     }
 }

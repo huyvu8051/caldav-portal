@@ -615,6 +615,35 @@ impl Db {
             .collect())
     }
 
+    /// One kind of this account's resources.
+    ///
+    /// Reads the resources themselves rather than deriving them from
+    /// `sync_pair`, so a calendar that exists with nothing syncing into it
+    /// is visible instead of absent. On the CalDAV side that state is
+    /// reachable -- the portal creates the collection, and the collection
+    /// outlives a pair that was removed without it.
+    pub async fn resources(&self, account_id: i64, kind: Kind) -> Result<Vec<Resource>> {
+        let rows = sqlx::query(
+            "SELECT id, external_id, display_name
+               FROM resource
+              WHERE account_id = $1 AND kind = $2
+              ORDER BY created_at, id",
+        )
+        .bind(account_id)
+        .bind(kind.as_str())
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| Resource {
+                id: r.get("id"),
+                kind,
+                external_id: r.get("external_id"),
+                display_name: r.get("display_name"),
+            })
+            .collect())
+    }
+
     /// Writes back names the provider has just told us.
     ///
     /// Called where the portal has a provider's list in hand anyway -- the
