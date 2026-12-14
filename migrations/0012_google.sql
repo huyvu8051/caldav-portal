@@ -79,3 +79,15 @@ ALTER TABLE calendar_link ADD CONSTRAINT calendar_link_one_destination CHECK (
 CREATE UNIQUE INDEX IF NOT EXISTS calendar_link_google_destination_idx
     ON calendar_link (google_connection_id, google_calendar_id)
     WHERE google_connection_id IS NOT NULL;
+
+-- The half of a Google connect that has to survive the redirect.
+--
+-- Separate from `login_flow` for the same reason `notion_flow` is: sign-in
+-- has no account yet, that is what it is establishing, while this starts from
+-- a session and must come back to the same one. Consuming the row on callback
+-- is what stops a replayed callback attaching a second grant.
+CREATE TABLE IF NOT EXISTS google_flow (
+    state      text PRIMARY KEY,
+    account_id bigint NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+    created_at timestamptz NOT NULL DEFAULT now()
+);

@@ -199,6 +199,101 @@ pub async fn notion_connect(
     Redirect::to(&server.notion.authorize_url(&state)).into_response()
 }
 
+pub async fn google_connect(Extension(server): Extension<ServerState>, jar: CookieJar) -> Response {
+    let Some(account_id) = account_of(&server, &jar).await else {
+        return Redirect::to("/signin").into_response();
+    };
+    let Some(google) = server.google.as_ref() else {
+        // Absent config is a deployment without Google, not a fault. The
+        // button is not rendered either, so reaching here means a stale tab
+        // or a typed URL.
+        return Redirect::to("/me?google=unconfigured").into_response();
+    };
+    let state = crate::oidc::random_token();
+    if let Err(e) = server.db.start_google_flow(&state, account_id).await {
+        tracing::error!(error = %e, "could not record the google flow");
+        return Redirect::to("/me?error=db").into_response();
+    }
+    Redirect::to(&google.authorize_url(&state)).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct GoogleCallback {
+    code: Option<String>,
+    state: Option<String>,
+    error: Option<String>,
+}
+
+pub async fn google_callback(
+    Extension(server): Extension<ServerState>,
+    Query(q): Query<GoogleCallback>,
+) -> Response {
+    if let Some(e) = q.error {
+        // `access_denied` is somebody pressing Cancel, which is a choice
+        // rather than a fault.
+        tracing::info!(error = %e, "google connect was not completed");
+        return Redirect::to("/me?google=cancelled").into_response();
+    }
+    let (Some(code), Some(state)) = (q.code, q.state) else {
+        return Redirect::to("/me?google=incomplete").into_response();
+    };
+    let Some(google) = server.google.as_ref() else {
+        return Redirect::to("/me?google=unconfigured").into_response();
+    };
+
+    // Consumed before the exchange, so a replayed callback cannot attach a
+    // second grant, and so the grant lands on the account that started the
+    // flow rather than on whoever is holding a cookie now.
+    let Ok(Some(account_id)) = server.db.finish_google_flow(&state).await else {
+        tracing::warn!("google callback with an unknown or expired state");
+        return Redirect::to("/me?google=expired").into_response();
+    };
+
+    let grant = match google.exchange(&code).await {
+        Ok(g) => g,
+        Err(e) => {
+            tracing::warn!(error = %e, "google token exchange failed");
+            return Redirect::to("/me?google=exchange").into_response();
+        }
+    };
+
+    // The one failure that looks like success. Google omits the refresh token
+    // when consent was not forced, and a connection stored without one works
+    // for an hour and then cannot be repaired by reconnecting -- the repair
+    // would hit the same path and store nothing again. `prompt=consent` on
+    // the authorize URL is what prevents it; this is the check that the
+    // prevention held.
+    let Some(refresh_token) = grant.refresh_token.as_deref().filter(|t| !t.is_empty()) else {
+        tracing::error!("google returned a grant with no refresh token");
+        return Redirect::to("/me?google=norefresh").into_response();
+    };
+
+    let who = match google.whoami(&grant.access_token).await {
+        Ok(w) => w,
+        Err(e) => {
+            tracing::warn!(error = %e, "could not read the google account");
+            return Redirect::to("/me?google=whoami").into_response();
+        }
+    };
+
+    if let Err(e) = server
+        .db
+        .put_google_connection(
+            account_id,
+            &who.sub,
+            who.email.as_deref().unwrap_or_default(),
+            refresh_token,
+        )
+        .await
+    {
+        tracing::error!(error = %e, "could not record the google connection");
+        return Redirect::to("/me?google=db").into_response();
+    }
+
+    tracing::info!(account = account_id, "google connected");
+    Redirect::to("/me?google=connected").into_response()
+}
+
 #[derive(Deserialize)]
 pub struct NotionCallback {
     code: Option<String>,

@@ -26,6 +26,16 @@ pub struct CalendarLink {
     pub notion_workspace_name: String,
 }
 
+/// A connected Google account, as the page needs it.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct GoogleAccount {
+    /// Which account. Somebody with two Gmail addresses cannot decide
+    /// anything without it.
+    pub email: String,
+    /// Google refused the grant, so anything syncing to it has stopped.
+    pub broken: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Credentials {
     pub email: String,
@@ -41,6 +51,12 @@ pub struct Credentials {
     /// the failure this whole product is arranged against; saying nothing
     /// here is how it would win.
     pub notion_broken: bool,
+    /// The connected Google account, if any.
+    ///
+    /// `None` rather than an empty string because never-connected and
+    /// connected-then-revoked need different words on the page, and a flat
+    /// pair of fields made that distinction a convention instead of a type.
+    pub google: Option<GoogleAccount>,
     pub links: Vec<CalendarLink>,
     /// Where to open the web calendar with the server and username already
     /// filled, if one is deployed. Empty means no button.
@@ -106,6 +122,7 @@ pub async fn my_credentials() -> Result<Option<Credentials>, ServerFnError> {
             username: u.clone(),
             password,
             notion_broken: notion_broken(&server, account_id).await?,
+            google: google_state(&server, account_id).await?,
             links: links(&server, account_id).await?,
             plan: plan_line(&level),
             plan_over: !level.has_room(),
@@ -157,6 +174,7 @@ pub async fn my_credentials() -> Result<Option<Credentials>, ServerFnError> {
             username: u,
             password,
             notion_broken: notion_broken(&server, account_id).await?,
+            google: google_state(&server, account_id).await?,
             links: links(&server, account_id).await?,
             plan: plan_line(&level),
             plan_over: !level.has_room(),
@@ -195,6 +213,7 @@ pub async fn my_credentials() -> Result<Option<Credentials>, ServerFnError> {
         username,
         password,
         notion_broken: notion_broken(&server, account_id).await?,
+        google: google_state(&server, account_id).await?,
         links: links(&server, account_id).await?,
         plan: plan_line(&level),
         plan_over: !level.has_room(),
@@ -337,6 +356,20 @@ async fn links(
         .collect())
 }
 
+/// The connected Google account and whether its grant was refused.
+#[cfg(feature = "ssr")]
+async fn google_state(
+    server: &crate::state::ServerState,
+    account_id: i64,
+) -> Result<Option<GoogleAccount>, ServerFnError> {
+    Ok(server
+        .db
+        .google_connection(account_id)
+        .await
+        .map_err(|e| ServerFnError::new(format!("could not read the google connection: {e}")))?
+        .map(|(email, broken)| GoogleAccount { email, broken }))
+}
+
 /// Whether any Notion connection has been refused.
 #[cfg(feature = "ssr")]
 async fn notion_broken(
@@ -398,6 +431,7 @@ pub async fn rotate_password() -> Result<Credentials, ServerFnError> {
         username,
         password,
         notion_broken: notion_broken(&server, account_id).await?,
+        google: google_state(&server, account_id).await?,
         links: links(&server, account_id).await?,
         plan: plan_line(&level),
         plan_over: !level.has_room(),
@@ -475,6 +509,7 @@ pub async fn unlink(link_id: i64) -> Result<Credentials, ServerFnError> {
         username,
         password,
         notion_broken: notion_broken(&server, account_id).await?,
+        google: google_state(&server, account_id).await?,
         links: links(&server, account_id).await?,
         plan: plan_line(&level),
         plan_over: !level.has_room(),
@@ -875,6 +910,7 @@ fn CredentialCard(
             // Only changes the empty-state wording: connecting is adding,
             // so the button goes to the same place either way.
             needs_notion=Signal::derive(move || credentials.get().links.is_empty())
+            google=Signal::derive(move || credentials.get().google)
         />
 
 
@@ -901,6 +937,10 @@ fn LinkList(
     /// this page has to go through connecting first.
     #[prop(into)]
     needs_notion: Signal<bool>,
+    /// The Google account, if the deployment has Google at all and somebody
+    /// has connected one.
+    #[prop(into)]
+    google: Signal<Option<GoogleAccount>>,
 ) -> impl IntoView {
     view! {
         <Show
@@ -1098,5 +1138,55 @@ fn LinkList(
             class="w-full h-12 inline-flex items-center justify-center rounded-full
                    bg-action text-canvas text-body font-semibold no-underline"
         />
+        {move || google_row(google.get())}
+    }
+}
+
+/// The Google account row.
+///
+/// Three states and not two. "Never connected" offers the connect; "connected"
+/// names the account, because somebody with two Gmail addresses cannot act on
+/// the word alone; "refused" says so and offers the repair, because a grant
+/// that has stopped is the failure this product is arranged against and
+/// saying nothing is how it wins -- the same argument `notion_broken` makes
+/// one screen up.
+///
+/// Reconnecting is the repair for the refused case *and* the way to switch
+/// accounts, so it is one link rather than two.
+fn google_row(google: Option<GoogleAccount>) -> impl IntoView {
+    view! {
+        <div class="mt-3">
+            {match google {
+                None => view! {
+                    <ServerLink
+                        href="/google/connect"
+                        label="Connect Google Calendar"
+                        testid="connect-google"
+                        button=true
+                        class="w-full h-12 inline-flex items-center justify-center rounded-full
+                               border border-hairline text-body no-underline"
+                    />
+                }.into_any(),
+                Some(g) if g.broken => view! {
+                    <p class="text-caption text-danger mb-2">
+                        "Google stopped accepting " {g.email.clone()}
+                        ". Anything syncing to it has stopped."
+                    </p>
+                    <ServerLink
+                        href="/google/connect"
+                        label="Reconnect Google"
+                        testid="reconnect-google"
+                        button=true
+                        class="w-full h-12 inline-flex items-center justify-center rounded-full
+                               border border-hairline text-body no-underline"
+                    />
+                }.into_any(),
+                Some(g) => view! {
+                    <p class="text-caption text-ink-muted">
+                        "Google connected as " {g.email.clone()}
+                    </p>
+                }.into_any(),
+            }}
+        </div>
     }
 }

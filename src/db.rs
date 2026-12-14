@@ -112,6 +112,8 @@ impl Db {
             include_str!("../migrations/0010_a_link_has_a_database.sql"),
             "\n",
             include_str!("../migrations/0011_sync_event.sql"),
+            "\n",
+            include_str!("../migrations/0012_google.sql"),
         ))
         .execute(&mut *tx)
         .await?;
@@ -410,6 +412,87 @@ impl Db {
                 notion_workspace_name: r.get("workspace_name"),
             })
             .collect())
+    }
+
+    // ---- Google connections ----
+
+    pub async fn start_google_flow(&self, state: &str, account_id: i64) -> Result<()> {
+        sqlx::query("INSERT INTO google_flow (state, account_id) VALUES ($1, $2)")
+            .bind(state)
+            .bind(account_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Consumes the flow, like `finish_notion_flow`: a replayed callback must
+    /// find nothing rather than attach a second grant.
+    pub async fn finish_google_flow(&self, state: &str) -> Result<Option<i64>> {
+        let row = sqlx::query(
+            "DELETE FROM google_flow
+             WHERE state = $1 AND created_at > now() - interval '10 minutes'
+             RETURNING account_id",
+        )
+        .bind(state)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|r| r.get("account_id")))
+    }
+
+    /// Records a Google grant, replacing any previous one for the same
+    /// Google account.
+    ///
+    /// `token_invalid_since = NULL` in the update is the point, exactly as it
+    /// is for Notion: reconnecting is how somebody repairs a revoked grant,
+    /// so it has to clear the mark that stopped the sync loop. Leaving it set
+    /// would make a successful reconnect indistinguishable from the broken
+    /// state it was meant to fix.
+    pub async fn put_google_connection(
+        &self,
+        account_id: i64,
+        google_sub: &str,
+        email: &str,
+        refresh_token: &str,
+    ) -> Result<i64> {
+        let row = sqlx::query(
+            "INSERT INTO google_connection
+               (account_id, google_sub, email, refresh_token)
+             VALUES ($1, $2, $3, $4)
+             ON CONFLICT (account_id, google_sub) DO UPDATE SET
+               email               = EXCLUDED.email,
+               refresh_token       = EXCLUDED.refresh_token,
+               token_invalid_since = NULL
+             RETURNING id",
+        )
+        .bind(account_id)
+        .bind(google_sub)
+        .bind(email)
+        .bind(refresh_token)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(row.get("id"))
+    }
+
+    /// The Google account connected to this portal account, if any.
+    ///
+    /// The email and whether the grant has been refused -- nothing else. The
+    /// same judgement `notion_broken` makes: a field nobody can act on is a
+    /// query per page load for a sentence nobody reads. The email is here
+    /// because somebody with two Gmail accounts has to know which one this
+    /// is before they can decide anything.
+    pub async fn google_connection(&self, account_id: i64) -> Result<Option<(String, bool)>> {
+        let row = sqlx::query(
+            "SELECT email, token_invalid_since
+             FROM google_connection WHERE account_id = $1
+             ORDER BY created_at LIMIT 1",
+        )
+        .bind(account_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|r| {
+            let invalid: Option<chrono::DateTime<chrono::Utc>> = r.get("token_invalid_since");
+            (r.get("email"), invalid.is_some())
+        }))
     }
 
     // ---- Notion connections ----

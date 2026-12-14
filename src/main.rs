@@ -61,6 +61,26 @@ async fn main() -> anyhow::Result<()> {
         env::var("NOTION_REDIRECT_URI")
             .map_err(|_| anyhow::anyhow!("NOTION_REDIRECT_URI is not set"))?,
     );
+    // All three or none: a client id without a secret, or without the
+    // redirect Google matches byte for byte, fails at the first connect with
+    // an error that names Google rather than this configuration.
+    let google = match (
+        env::var("GOOGLE_CLIENT_ID"),
+        env::var("GOOGLE_CLIENT_SECRET"),
+        env::var("GOOGLE_REDIRECT_URI"),
+    ) {
+        (Ok(id), Ok(secret), Ok(redirect))
+            if !id.is_empty() && !secret.is_empty() && !redirect.is_empty() =>
+        {
+            Some(caldav_portal::google_oauth::GoogleOauth::new(
+                id, secret, redirect,
+            ))
+        }
+        _ => {
+            tracing::info!("GOOGLE_* unset: the google destination is off");
+            None
+        }
+    };
     let caldav = caldav_portal::caldav_admin::CaldavAdmin::new(
         &env::var("CALDAV_ADMIN_URL")
             .map_err(|_| anyhow::anyhow!("CALDAV_ADMIN_URL is not set"))?,
@@ -76,6 +96,7 @@ async fn main() -> anyhow::Result<()> {
         oidc,
         caldav,
         notion,
+        google,
         caldav_public_url: env::var("CALDAV_PUBLIC_URL")
             .map_err(|_| anyhow::anyhow!("CALDAV_PUBLIC_URL is not set (what a phone types in)"))?,
         // Optional: without it `/me` simply does not offer the web calendar.
@@ -126,6 +147,14 @@ async fn main() -> anyhow::Result<()> {
         .route(
             "/notion/callback",
             axum::routing::get(caldav_portal::routes::notion_callback),
+        )
+        .route(
+            "/google/connect",
+            axum::routing::get(caldav_portal::routes::google_connect),
+        )
+        .route(
+            "/google/callback",
+            axum::routing::get(caldav_portal::routes::google_callback),
         )
         .leptos_routes(&leptos_options, routes, {
             let options = leptos_options.clone();
