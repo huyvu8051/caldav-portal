@@ -10,23 +10,32 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CalendarLink {
     pub id: i64,
+    /// The Notion database's title, which is the row's heading.
     pub name: String,
-    /// The collection path, for a CalDAV link. Joined with the server
-    /// origin for display, because a client that cannot discover needs the
-    /// whole URL. Empty for a Google link, which has no URL to hand anyone.
+    /// The collection path, for a CalDAV link. Joined with the server origin
+    /// for display, because a client that cannot discover needs the whole
+    /// URL. Empty for a Google link, which has no URL to hand anyone.
     pub uri: String,
-    /// The Google calendar this writes into, as "<calendar> · <account>".
+    /// `true` when this writes into a Google calendar.
     ///
-    /// Empty for a CalDAV link. Two fields rather than an enum here because
-    /// this struct crosses the server-function boundary and the view reads
-    /// both with `is_empty()` -- the database already refuses a row with
-    /// neither, so the pair cannot disagree.
-    pub google: String,
-    /// Where this calendar lives in Notion. Empty when the link predates
-    /// template duplication and has no database recorded.
+    /// A flag rather than an enum because this struct crosses the server
+    /// function boundary and the view only branches on it; the database
+    /// already refuses a destination that is neither.
+    pub is_google: bool,
+    /// The destination calendar's name, as the portal has it cached.
+    ///
+    /// Read from `resource.display_name`, not from the provider. This used to
+    /// be the calendar id, and the view turned it into a name using the list
+    /// the Google picker had loaded -- so a link row could not be drawn until
+    /// Google answered, and the page hung on a spinner when it did not. The
+    /// id itself was never showable: for a secondary calendar it reads
+    /// `c_8e1f...@group.calendar.google.com`, and for the primary one it is
+    /// the account's own email, which rendered as
+    /// "Google · you@gmail.com · you@gmail.com" and looked like a bug.
+    pub target_name: String,
+    /// Where this calendar lives in Notion.
     pub notion_url: String,
-    /// The Notion database id as stored, not as a URL. Empty for a link
-    /// that predates duplication.
+    /// The Notion database id as stored, not as a URL.
     pub notion_database_id: String,
     /// Which Notion grant this syncs through.
     pub notion_connection_id: i64,
@@ -37,6 +46,11 @@ pub struct CalendarLink {
 /// One Google calendar, as the picker needs it.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct GoogleCalendar {
+    /// The id, so a link row can find its own calendar's name. The page
+    /// already loads this list for the picker, so naming a link costs
+    /// nothing extra -- and a name read now cannot go stale the way a name
+    /// copied into the link at pick time would.
+    pub id: String,
     pub summary: String,
     pub primary: bool,
     /// Where picking this one goes, built on the server.
@@ -349,6 +363,8 @@ fn plan_line(level: &crate::billing::AccessLevel) -> String {
 }
 
 /// The calendars this account has linked.
+///
+/// One query, and no provider call. Both ends are named out of `resource`.
 #[cfg(feature = "ssr")]
 async fn links(
     server: &crate::state::ServerState,
@@ -356,38 +372,29 @@ async fn links(
 ) -> Result<Vec<CalendarLink>, ServerFnError> {
     let rows = server
         .db
-        .links(account_id)
+        .pairs(account_id)
         .await
         .map_err(|e| ServerFnError::new(format!("could not list links: {e}")))?;
     Ok(rows
         .into_iter()
-        .map(|l| CalendarLink {
-            id: l.id,
-            name: l.display_name,
-            uri: match &l.destination {
-                crate::db::LinkDestination::Caldav { collection } => collection.clone(),
-                crate::db::LinkDestination::Google { .. } => String::new(),
+        .map(|p| CalendarLink {
+            id: p.id,
+            name: p.source.display_name,
+            is_google: p.target.kind == crate::db::Kind::GoogleCalendar,
+            uri: match p.target.kind {
+                crate::db::Kind::CaldavCalendar => p.target.external_id.clone(),
+                _ => String::new(),
             },
-            google: match &l.destination {
-                crate::db::LinkDestination::Caldav { .. } => String::new(),
-                crate::db::LinkDestination::Google { calendar_id, email } => {
-                    if email.is_empty() {
-                        calendar_id.clone()
-                    } else {
-                        format!("{calendar_id} · {email}")
-                    }
-                }
-            },
+            target_name: p.target.display_name,
             // notion.so accepts the id with the dashes stripped, which is
             // the form Notion's own links use.
-            notion_url: l
-                .notion_database_id
-                .clone()
-                .map(|id| format!("https://notion.so/{}", id.replace('-', "")))
-                .unwrap_or_default(),
-            notion_database_id: l.notion_database_id.unwrap_or_default(),
-            notion_connection_id: l.notion_connection_id,
-            notion_workspace_name: l.notion_workspace_name,
+            notion_url: format!(
+                "https://notion.so/{}",
+                p.source.external_id.replace('-', "")
+            ),
+            notion_database_id: p.source.external_id,
+            notion_connection_id: p.notion_connection_id,
+            notion_workspace_name: p.notion_workspace_name,
         })
         .collect())
 }
@@ -446,11 +453,32 @@ pub async fn my_google_calendars() -> Result<Vec<GoogleCalendar>, ServerFnError>
         Err(e) => return Err(ServerFnError::new(format!("google token: {e}"))),
     };
 
-    Ok(crate::google_api::calendars(&token)
+    let listed = crate::google_api::calendars(&token)
         .await
-        .map_err(|e| ServerFnError::new(format!("google calendars: {e}")))?
+        .map_err(|e| ServerFnError::new(format!("google calendars: {e}")))?;
+
+    // Google's names are in hand, so the cached ones catch up here.
+    //
+    // This is the only place the portal learns that a calendar was renamed,
+    // and it costs no request of its own -- the list was fetched for the
+    // picker either way. Failing to write them back is not worth failing the
+    // page for: the rows keep the name they had.
+    let _ = server
+        .db
+        .refresh_resource_names(
+            account_id,
+            crate::db::Kind::GoogleCalendar,
+            &listed
+                .iter()
+                .map(|c| (c.id.clone(), c.summary.clone()))
+                .collect::<Vec<_>>(),
+        )
+        .await;
+
+    Ok(listed
         .into_iter()
         .map(|c| GoogleCalendar {
+            id: c.id.clone(),
             connect_href: format!(
                 "/notion/connect?google_calendar={}",
                 crate::notion_oauth::urlencode(&c.id),
@@ -555,14 +583,16 @@ pub async fn unlink(link_id: i64) -> Result<Credentials, ServerFnError> {
         .ok_or_else(|| ServerFnError::new("session points at no account"))?;
 
     // Scoped by account, so a guessed id belonging to somebody else finds
-    // nothing rather than deleting their calendar.
-    let link = server
+    // nothing rather than deleting their calendar. `release_pair` scopes
+    // again; this read is what decides whether a collection has to be
+    // removed first.
+    let pair = server
         .db
-        .links(account_id)
+        .pairs(account_id)
         .await
         .map_err(|e| ServerFnError::new(e.to_string()))?
         .into_iter()
-        .find(|l| l.id == link_id)
+        .find(|p| p.id == link_id)
         .ok_or_else(|| ServerFnError::new("no such link"))?;
 
     let username = account
@@ -579,16 +609,16 @@ pub async fn unlink(link_id: i64) -> Result<Credentials, ServerFnError> {
     // Google calendar itself would be wrong twice over: the portal did not
     // create it, and it is where the person keeps their actual appointments.
     // Unlinking stops the sync and leaves their calendar as it stands.
-    if let crate::db::LinkDestination::Caldav { collection } = &link.destination {
+    if pair.target.kind == crate::db::Kind::CaldavCalendar {
         crate::caldav_client::CaldavClient::new(&server.caldav_public_url)
-            .delete_calendar(&username, &password, collection)
+            .delete_calendar(&username, &password, &pair.target.external_id)
             .await
             .map_err(|e| ServerFnError::new(format!("could not remove the calendar: {e}")))?;
     }
 
     server
         .db
-        .release_link(link_id)
+        .release_pair(account_id, link_id)
         .await
         .map_err(|e| ServerFnError::new(e.to_string()))?;
 
@@ -1039,6 +1069,11 @@ fn LinkList(
     #[prop(into)]
     google: Signal<Option<GoogleAccount>>,
 ) -> impl IntoView {
+    // The picker's list, and only the picker's. The link rows used to read
+    // it too, to turn a calendar id into a name -- which meant a row could
+    // not be drawn until Google answered, and on a slow or revoked grant the
+    // whole list sat behind a spinner. The name is stored now.
+    let calendars = Resource::new(|| (), |_| my_google_calendars());
     view! {
         <Show
             when=move || !links.get().is_empty()
@@ -1067,8 +1102,8 @@ fn LinkList(
                         // calendar client -- the calendar already lives in
                         // their Google account. Showing an empty CopyRow
                         // would offer a copy button for nothing.
-                        let google = l.google.clone();
-                        let is_google = !google.is_empty();
+                        let is_google = l.is_google;
+                        let target_name = l.target_name.clone();
                         let notion = l.notion_url.clone();
                         let has_notion = !notion.is_empty();
                         let id = l.id;
@@ -1094,12 +1129,13 @@ fn LinkList(
                                     when=move || !is_google
                                     fallback={
                                         let name = l.name.clone();
-                                        let google = google.clone();
+                                        let target_name = target_name.clone();
                                         move || view! {
                                             <div class="px-4 py-3" data-testid="link-google">
                                                 <p class="text-body">{name.clone()}</p>
                                                 <p class="text-caption text-ink-48">
-                                                    "Google · " {google.clone()}
+                                                    "Syncs into Google · "
+                                                    {target_name.clone()}
                                                 </p>
                                             </div>
                                         }
@@ -1257,7 +1293,7 @@ fn LinkList(
             class="w-full h-12 inline-flex items-center justify-center rounded-full
                    bg-action text-canvas text-body font-semibold no-underline"
         />
-        {move || google_row(google.get())}
+        {move || google_row(google.get(), calendars)}
     }
 }
 
@@ -1273,8 +1309,7 @@ fn LinkList(
 /// loading the links here to compare, and the claim is guarded by a unique
 /// index anyway: picking a taken one fails with a message instead of silently
 /// making a second link.
-fn google_picker() -> impl IntoView {
-    let calendars = Resource::new(|| (), |_| my_google_calendars());
+fn google_picker(calendars: Resource<Result<Vec<GoogleCalendar>, ServerFnError>>) -> impl IntoView {
     view! {
             <Suspense fallback=|| view! { <p class="text-caption text-ink-48">"Loading calendars…"</p> }>
                 {move || Suspend::new(async move {
@@ -1343,7 +1378,10 @@ fn google_picker() -> impl IntoView {
 ///
 /// Reconnecting is the repair for the refused case *and* the way to switch
 /// accounts, so it is one link rather than two.
-fn google_row(google: Option<GoogleAccount>) -> impl IntoView {
+fn google_row(
+    google: Option<GoogleAccount>,
+    calendars: Resource<Result<Vec<GoogleCalendar>, ServerFnError>>,
+) -> impl IntoView {
     view! {
         <div class="mt-3">
             {match google {
@@ -1375,7 +1413,7 @@ fn google_row(google: Option<GoogleAccount>) -> impl IntoView {
                     <p class="text-caption text-ink-48 mb-2">
                         "Google connected as " {g.email.clone()}
                     </p>
-                    {google_picker()}
+                    {google_picker(calendars)}
                 }.into_any(),
             }}
         </div>

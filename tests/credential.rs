@@ -38,6 +38,14 @@ fn username() -> String {
     format!("tu{}", &caldav_portal::oidc::random_token()[..16])
 }
 
+/// A CalDAV destination, named after the database like the real caller does.
+fn into_caldav(uri: &str, name: &str) -> caldav_portal::db::NewTarget {
+    caldav_portal::db::NewTarget::Caldav {
+        collection: uri.to_string(),
+        name: name.to_string(),
+    }
+}
+
 #[tokio::test]
 async fn migrating_twice_is_not_an_error() {
     // caldav-rs crash-looped on exactly this: a migration that is fine once
@@ -265,20 +273,29 @@ async fn a_failed_calendar_creation_does_not_lock_the_page_out() {
         .unwrap();
     let page = format!("page-{}", caldav_portal::oidc::random_token());
 
-    // Generated, not fixed: `caldav_calendar_uri` is UNIQUE, so a literal
-    // collides with this test's own previous run. The same mistake cost a
-    // red suite once already.
+    // Generated, not fixed: a collection path is unique across the whole
+    // install (`resource_caldav_path_is_global`), so a literal collides with
+    // this test's own previous run. The same mistake cost a red suite once
+    // already.
     let uri = format!("/calendars/u1/{}/", username());
 
     let first = db
-        .claim_link(id, conn, &page, "Work", &uri)
+        .claim_pair(id, conn, &page, "Work", into_caldav(&uri, "Work"))
         .await
         .unwrap()
         .expect("the first claim wins");
-    db.release_link(first).await.unwrap();
+    db.release_pair(id, first).await.unwrap();
 
-    let again = db.claim_link(id, conn, &page, "Work", &uri).await.unwrap();
+    let again = db
+        .claim_pair(id, conn, &page, "Work", into_caldav(&uri, "Work"))
+        .await
+        .unwrap();
     assert!(again.is_some(), "a retry after a release must succeed");
+    assert_eq!(
+        db.pairs(id).await.unwrap().len(),
+        1,
+        "the release left a second pair behind"
+    );
 }
 
 #[tokio::test]
@@ -291,32 +308,21 @@ async fn the_same_page_cannot_be_linked_twice() {
         .unwrap();
     let page = format!("page-{}", caldav_portal::oidc::random_token());
 
+    let uri = format!("/calendars/u1/{}/", username());
     assert!(db
-        .claim_link(
-            id,
-            conn,
-            &page,
-            "Work",
-            &format!("/calendars/u1/{}/", username())
-        )
+        .claim_pair(id, conn, &page, "Work", into_caldav(&uri, "Work"))
         .await
         .unwrap()
         .is_some());
     assert!(
-        db.claim_link(
-            id,
-            conn,
-            &page,
-            "Work",
-            &format!("/calendars/u1/{}/", username())
-        )
-        .await
-        .unwrap()
-        .is_none(),
+        db.claim_pair(id, conn, &page, "Work", into_caldav(&uri, "Work"))
+            .await
+            .unwrap()
+            .is_none(),
         "two calendars racing to own one Notion database is the thing the \
          constraint exists to stop"
     );
-    assert_eq!(db.links(id).await.unwrap().len(), 1);
+    assert_eq!(db.pairs(id).await.unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -514,13 +520,16 @@ async fn a_reconnect_flow_is_remembered_as_one() {
     );
 }
 
-/// The invariant 0010 adds: a link names a Notion database, or it is not a
-/// link.
+/// What the schema refuses, tested against the schema rather than the code.
 ///
-/// Its own schema. These tests add and drop a table-level constraint, and
-/// the rest of this file shares one database -- isolation here is not
-/// tidiness, it is the difference between a real failure and a race.
-mod a_link_has_a_database {
+/// These are the constraints the resource model is *for*: the old shape
+/// enforced "exactly one destination" with a six-clause CHECK on nullable
+/// columns, and could not enforce "the source is a Notion database" at all.
+///
+/// Their own schema. The rest of this file shares one database, and a test
+/// that inserts deliberately-invalid rows should not race with one that
+/// counts rows.
+mod the_schema_refuses {
     use caldav_portal::db::Db;
 
     /// A schema of its own, migrated, dropped when the test ends.
@@ -552,109 +561,147 @@ mod a_link_has_a_database {
         (db, raw, schema)
     }
 
-    async fn validated(raw: &sqlx::PgPool) -> bool {
-        use sqlx::Row;
-        sqlx::query(
-            "SELECT convalidated FROM pg_constraint
-             WHERE conname = 'calendar_link_has_database'
-               AND conrelid = 'calendar_link'::regclass",
-        )
-        .fetch_one(raw)
-        .await
-        .unwrap()
-        .get("convalidated")
-    }
-
-    /// Simulates the real history: rows written before the constraint
-    /// existed. It has to be dropped first, because NOT VALID still refuses
-    /// new rows -- which is the point of it, and also why a legacy row
-    /// cannot simply be inserted.
-    async fn plant_a_legacy_row(raw: &sqlx::PgPool) {
+    /// An account with both grants and one resource of every kind.
+    async fn fixture(raw: &sqlx::PgPool) {
         sqlx::raw_sql(
-            "ALTER TABLE calendar_link DROP CONSTRAINT IF EXISTS calendar_link_has_database;
-             INSERT INTO account (keycloak_sub, email) VALUES ('legacy-sub', 'legacy@example.com');
+            "INSERT INTO account (keycloak_sub, email, caldav_username)
+                  VALUES ('s', 'e@example.com', 'u1');
              INSERT INTO notion_connection (account_id, access_token, workspace_id, workspace_name)
-               SELECT id, 'tok', 'ws-1', 'ws' FROM account WHERE keycloak_sub = 'legacy-sub';
-             INSERT INTO calendar_link
-               (account_id, notion_connection_id, notion_database_id, display_name,
-                caldav_calendar_uri, notion_parent_page)
-             SELECT a.id, c.id, NULL, 'Legacy', '/calendars/legacy/notion-aaaaaaaaaaaa/', 'page-1'
-             FROM account a JOIN notion_connection c ON c.account_id = a.id
-             WHERE a.keycloak_sub = 'legacy-sub';",
+                  SELECT id, 'tok', 'ws-1', 'ws' FROM account WHERE keycloak_sub = 's';
+             INSERT INTO google_connection (account_id, google_sub, email, refresh_token)
+                  SELECT id, 'gsub', 'g@example.com', '1//r' FROM account WHERE keycloak_sub = 's';
+             INSERT INTO resource (account_id, kind, external_id, display_name, notion_connection_id)
+                  SELECT a.id, 'notion_database', 'db-1', 'Work', c.id
+                    FROM account a JOIN notion_connection c ON c.account_id = a.id
+                   WHERE a.keycloak_sub = 's';
+             INSERT INTO resource (account_id, kind, external_id, display_name)
+                  SELECT id, 'caldav_calendar', '/calendars/u1/db-1/', 'Work'
+                    FROM account WHERE keycloak_sub = 's';
+             INSERT INTO resource (account_id, kind, external_id, display_name, google_connection_id)
+                  SELECT a.id, 'google_calendar', 'cal@group.calendar.google.com', 'Personal', g.id
+                    FROM account a JOIN google_connection g ON g.account_id = a.id
+                   WHERE a.keycloak_sub = 's';",
         )
         .execute(raw)
         .await
         .unwrap();
     }
 
+    /// The constraint the table-per-kind shape could not have had.
+    ///
+    /// With `notion_database`, `caldav_calendar` and `google_calendar` as
+    /// three tables joined by a relation table of `(kind, id)` pairs, this
+    /// row would insert: Postgres has no polymorphic REFERENCES, so nothing
+    /// would check that a source id names a database rather than a calendar,
+    /// and the rule would live in a trigger or in the application. The
+    /// composite foreign key on `(id, kind)` is what makes it a schema fact.
     #[tokio::test]
-    async fn a_new_link_without_a_database_is_refused() {
+    async fn a_calendar_cannot_be_the_source_of_a_pair() {
         let (_db, raw, schema) = scoped().await;
+        fixture(&raw).await;
         let err = sqlx::raw_sql(
-            "INSERT INTO account (keycloak_sub, email) VALUES ('s', 'e@example.com');
-             INSERT INTO notion_connection (account_id, access_token, workspace_id, workspace_name)
-               SELECT id, 'tok', 'ws-1', 'ws' FROM account WHERE keycloak_sub = 's';
-             INSERT INTO calendar_link
-               (account_id, notion_connection_id, notion_database_id, display_name,
-                caldav_calendar_uri)
-             SELECT a.id, c.id, NULL, 'No database', '/calendars/x/y/'
-             FROM account a JOIN notion_connection c ON c.account_id = a.id
-             WHERE a.keycloak_sub = 's';",
+            "INSERT INTO sync_pair (account_id, source_id, target_id, target_kind)
+                  SELECT c.account_id, c.id, g.id, 'google_calendar'
+                    FROM resource c, resource g
+                   WHERE c.kind = 'caldav_calendar' AND g.kind = 'google_calendar';",
         )
         .execute(&raw)
         .await;
-        assert!(err.is_err(), "a link with no database id was accepted");
+        assert!(
+            err.is_err(),
+            "a CalDAV collection was accepted as the source of a sync"
+        );
         drop_schema(&schema).await;
     }
 
+    /// The other half: events cannot flow into a Notion database.
     #[tokio::test]
-    async fn a_legacy_row_does_not_stop_the_migration() {
-        // The one that matters for production right now: migrate() runs at
-        // startup on every replica, so a migration that refuses while a
-        // stale row exists is not a failed migration, it is a crash loop.
-        let (db, raw, schema) = scoped().await;
-        plant_a_legacy_row(&raw).await;
-
-        db.migrate()
-            .await
-            .expect("a legacy row must not fail migrate");
-        assert!(
-            !validated(&raw).await,
-            "the constraint claims to be validated while a NULL row exists"
-        );
-
-        // And it still refuses anything new, which is what NOT VALID buys:
-        // the legacy row is tolerated, another one is not.
-        let again = sqlx::raw_sql(
-            "INSERT INTO calendar_link
-               (account_id, notion_connection_id, notion_database_id, display_name,
-                caldav_calendar_uri)
-             SELECT a.id, c.id, NULL, 'Another', '/calendars/legacy/second/'
-             FROM account a JOIN notion_connection c ON c.account_id = a.id
-             WHERE a.keycloak_sub = 'legacy-sub';",
+    async fn a_database_cannot_be_the_target_of_a_pair() {
+        let (_db, raw, schema) = scoped().await;
+        fixture(&raw).await;
+        let err = sqlx::raw_sql(
+            "INSERT INTO sync_pair (account_id, source_id, target_id, target_kind)
+                  SELECT d.account_id, d.id, d.id, 'notion_database'
+                    FROM resource d WHERE d.kind = 'notion_database';",
         )
         .execute(&raw)
         .await;
-        assert!(again.is_err(), "NOT VALID let a second NULL row in");
+        assert!(err.is_err(), "a Notion database was accepted as a target");
         drop_schema(&schema).await;
     }
 
+    /// A resource reached through the wrong kind of grant.
+    ///
+    /// This is what the old `calendar_link_one_destination` CHECK was doing
+    /// with six clauses across four nullable columns. Here the rule is one
+    /// clause per kind and it reads as a sentence.
     #[tokio::test]
-    async fn it_validates_itself_once_the_legacy_row_is_gone() {
-        let (db, raw, schema) = scoped().await;
-        plant_a_legacy_row(&raw).await;
-        db.migrate().await.unwrap();
-        assert!(!validated(&raw).await);
+    async fn a_google_calendar_cannot_hang_off_a_notion_grant() {
+        let (_db, raw, schema) = scoped().await;
+        fixture(&raw).await;
+        let err = sqlx::raw_sql(
+            "INSERT INTO resource (account_id, kind, external_id, notion_connection_id)
+                  SELECT c.account_id, 'google_calendar', 'wrong@group.calendar.google.com', c.id
+                    FROM notion_connection c;",
+        )
+        .execute(&raw)
+        .await;
+        assert!(err.is_err(), "a Google calendar took a Notion grant");
+        drop_schema(&schema).await;
+    }
 
-        sqlx::raw_sql("DELETE FROM calendar_link WHERE notion_database_id IS NULL")
-            .execute(&raw)
-            .await
-            .unwrap();
-        db.migrate().await.unwrap();
-        assert!(
-            validated(&raw).await,
-            "the constraint stayed NOT VALID after the last NULL row went"
-        );
+    /// A calendar receives from one database, not two.
+    ///
+    /// Replaces `caldav_calendar_uri UNIQUE` and the partial index the
+    /// Google destination had. Two sources writing one calendar would have
+    /// them overwriting each other's events.
+    #[tokio::test]
+    async fn one_calendar_cannot_receive_from_two_databases() {
+        let (_db, raw, schema) = scoped().await;
+        fixture(&raw).await;
+        sqlx::raw_sql(
+            "INSERT INTO resource (account_id, kind, external_id, display_name, notion_connection_id)
+                  SELECT a.id, 'notion_database', 'db-2', 'Other', c.id
+                    FROM account a JOIN notion_connection c ON c.account_id = a.id;
+             INSERT INTO sync_pair (account_id, source_id, target_id, target_kind)
+                  SELECT d.account_id, d.id, g.id, 'google_calendar'
+                    FROM resource d, resource g
+                   WHERE d.external_id = 'db-1' AND g.kind = 'google_calendar';",
+        )
+        .execute(&raw)
+        .await
+        .unwrap();
+        let err = sqlx::raw_sql(
+            "INSERT INTO sync_pair (account_id, source_id, target_id, target_kind)
+                  SELECT d.account_id, d.id, g.id, 'google_calendar'
+                    FROM resource d, resource g
+                   WHERE d.external_id = 'db-2' AND g.kind = 'google_calendar';",
+        )
+        .execute(&raw)
+        .await;
+        assert!(err.is_err(), "two databases landed on one calendar");
+        drop_schema(&schema).await;
+    }
+
+    /// A collection path belongs to one account across the whole install.
+    ///
+    /// caldav-rs's namespace is global, not per account, so the per-account
+    /// `UNIQUE (account_id, kind, external_id)` is not enough on its own:
+    /// two accounts holding one path would be two portals writing into one
+    /// collection.
+    #[tokio::test]
+    async fn two_accounts_cannot_hold_one_collection_path() {
+        let (_db, raw, schema) = scoped().await;
+        fixture(&raw).await;
+        let err = sqlx::raw_sql(
+            "INSERT INTO account (keycloak_sub, email) VALUES ('s2', 'e2@example.com');
+             INSERT INTO resource (account_id, kind, external_id)
+                  SELECT id, 'caldav_calendar', '/calendars/u1/db-1/'
+                    FROM account WHERE keycloak_sub = 's2';",
+        )
+        .execute(&raw)
+        .await;
+        assert!(err.is_err(), "two accounts took one collection path");
         drop_schema(&schema).await;
     }
 
@@ -681,7 +728,7 @@ async fn two_databases_landing_on_one_uri_is_an_error_not_a_shrug() {
     // template came back with ids sharing their first thirteen characters,
     // the slug truncated to twelve, and all three produced the same
     // collection URI. `ON CONFLICT DO NOTHING` with no target swallowed the
-    // second and third inserts, `claim_link` answered None, and the caller
+    // second and third inserts, the claim answered None, and the caller
     // read None as "already linked" and told the user the calendar had been
     // created. Three connects, one calendar, three confirmations.
     //
@@ -696,14 +743,28 @@ async fn two_databases_landing_on_one_uri_is_an_error_not_a_shrug() {
         .unwrap();
     let uri = format!("/calendars/u1/{}/", username());
 
-    db.claim_link(id, conn, &format!("db-{}", sub()), "Work", &uri)
-        .await
-        .unwrap()
-        .expect("the first claim wins");
+    db.claim_pair(
+        id,
+        conn,
+        &format!("db-{}", sub()),
+        "Work",
+        into_caldav(&uri, "Work"),
+    )
+    .await
+    .unwrap()
+    .expect("the first claim wins");
 
-    // A *different* database, same URI.
+    // A *different* database, same URI. `UNIQUE (target_id)` is what catches
+    // it now -- the conflict target names the source, so this is not a
+    // replay and must not be absorbed as one.
     let second = db
-        .claim_link(id, conn, &format!("db-{}", sub()), "Work", &uri)
+        .claim_pair(
+            id,
+            conn,
+            &format!("db-{}", sub()),
+            "Work",
+            into_caldav(&uri, "Work"),
+        )
         .await;
     assert!(
         second.is_err(),
@@ -724,41 +785,34 @@ async fn the_same_database_twice_is_still_absorbed() {
         .unwrap();
     let database = format!("db-{}", sub());
 
-    db.claim_link(
-        id,
-        conn,
-        &database,
-        "Work",
-        &format!("/calendars/u1/{}/", username()),
-    )
-    .await
-    .unwrap()
-    .expect("the first claim wins");
+    let uri = format!("/calendars/u1/{}/", username());
+    db.claim_pair(id, conn, &database, "Work", into_caldav(&uri, "Work"))
+        .await
+        .unwrap()
+        .expect("the first claim wins");
 
     let replay = db
-        .claim_link(
-            id,
-            conn,
-            &database,
-            "Work",
-            &format!("/calendars/u1/{}/", username()),
-        )
+        .claim_pair(id, conn, &database, "Work", into_caldav(&uri, "Work"))
         .await
         .expect("a replay must not be an error");
     assert!(replay.is_none(), "a replay must report the link as taken");
 }
 
-/// Reading a link whose destination is Google must not panic.
+/// A Google link is readable, and names its calendar without asking Google.
 ///
-/// `calendar_link.caldav_calendar_uri` became nullable when the Google
-/// destination arrived, and `links()` was still reading it as a plain
-/// `String`. Every Google link would have made `/me` panic on load -- not
-/// the link's own row, the whole page, for an account that had one. It never
-/// fired in development because nothing had created a Google link yet, which
-/// is exactly the kind of gap a test closes and a manual check does not.
+/// Two bugs are nailed down here. The first: `caldav_calendar_uri` became
+/// nullable when the Google destination arrived and the reader was still
+/// taking it as a plain `String`, so one Google link panicked the whole
+/// `/me` page -- which never fired in development because nothing had
+/// created one yet.
+///
+/// The second is the reason for `resource.display_name`. The row used to
+/// carry the calendar *id*, and the page turned it into a name using the
+/// list the Google picker had loaded, so no link row could be drawn until
+/// Google answered. Here the name comes out of the same query as the row.
 #[tokio::test]
-async fn a_google_link_is_readable_rather_than_a_panic() {
-    use caldav_portal::db::LinkDestination;
+async fn a_google_link_is_readable_and_already_named() {
+    use caldav_portal::db::{Kind, NewTarget};
 
     let db = db().await;
     let account = db.upsert_account(&sub(), "g@example.com").await.unwrap();
@@ -771,33 +825,222 @@ async fn a_google_link_is_readable_rather_than_a_panic() {
         .await
         .unwrap();
 
-    let link = db
-        .claim_google_link(
+    let pair = db
+        .claim_pair(
             account,
             conn,
             "db-g",
             "Work",
-            google,
-            "cal@group.calendar.google.com",
+            NewTarget::Google {
+                connection_id: google,
+                calendar_id: "cal@group.calendar.google.com".into(),
+                name: "Personal".into(),
+            },
         )
         .await
         .unwrap()
         .expect("a fresh database is not a replay");
 
-    let links = db.links(account).await.unwrap();
-    let row = links
+    let pairs = db.pairs(account).await.unwrap();
+    let row = pairs
         .iter()
-        .find(|l| l.id == link)
-        .expect("the link is listed");
-    match &row.destination {
-        LinkDestination::Google { calendar_id, email } => {
-            assert_eq!(calendar_id, "cal@group.calendar.google.com");
-            // Carried from the connection, so the row can say *which*
-            // account without a second query per link.
-            assert_eq!(email, "g@example.com");
-        }
-        other => panic!("expected a google destination, got {other:?}"),
-    }
+        .find(|p| p.id == pair)
+        .expect("the pair is listed");
+    assert_eq!(row.target.kind, Kind::GoogleCalendar);
     // The key everything the bridge stores is filed under.
-    assert_eq!(row.destination.key(), "cal@group.calendar.google.com");
+    assert_eq!(row.target.external_id, "cal@group.calendar.google.com");
+    assert_eq!(
+        row.target.display_name, "Personal",
+        "the row has to name the calendar without a call to Google"
+    );
+    // Carried from the connection, so the row can say *which* account
+    // without a second query per link.
+    assert_eq!(row.google_email.as_deref(), Some("g@example.com"));
+    assert_eq!(row.source.external_id, "db-g");
+    assert_eq!(row.source.display_name, "Work");
+}
+
+/// The capability the old shape forbade by constraint rather than by reason.
+///
+/// `calendar_link_one_destination` allowed a link exactly one destination,
+/// so a Notion database could feed a CalDAV collection or a Google calendar
+/// and never both. Nothing about the sync made that true; it was a side
+/// effect of holding the destination in columns.
+#[tokio::test]
+async fn one_database_can_sync_into_both_a_collection_and_a_google_calendar() {
+    use caldav_portal::db::{Kind, NewTarget};
+
+    let db = db().await;
+    let account = db.upsert_account(&sub(), "b@example.com").await.unwrap();
+    let conn = db
+        .put_notion_connection(account, "tok", &username(), "W", "b")
+        .await
+        .unwrap();
+    let google = db
+        .put_google_connection(account, &sub(), "b@example.com", "1//refresh")
+        .await
+        .unwrap();
+    let database = format!("db-{}", sub());
+    let uri = format!("/calendars/u1/{}/", username());
+
+    db.claim_pair(account, conn, &database, "Work", into_caldav(&uri, "Work"))
+        .await
+        .unwrap()
+        .expect("the collection is the first destination");
+    db.claim_pair(
+        account,
+        conn,
+        &database,
+        "Work",
+        NewTarget::Google {
+            connection_id: google,
+            calendar_id: format!("{}@group.calendar.google.com", username()),
+            name: "Personal".into(),
+        },
+    )
+    .await
+    .unwrap()
+    .expect("a second destination of a different kind is not a replay");
+
+    let kinds: Vec<Kind> = db
+        .pairs(account)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|p| p.target.kind)
+        .collect();
+    assert_eq!(kinds.len(), 2, "got {kinds:?}");
+    assert!(kinds.contains(&Kind::CaldavCalendar));
+    assert!(kinds.contains(&Kind::GoogleCalendar));
+}
+
+/// Unlinking one destination must not take the other's source with it.
+///
+/// `release_pair` deletes the Notion database too, but only when nothing
+/// else syncs out of it. Getting that condition backwards would make
+/// disconnecting a Google calendar silently delete the CalDAV link beside it
+/// -- via `ON DELETE CASCADE`, so with no error anywhere.
+#[tokio::test]
+async fn releasing_one_destination_leaves_the_other_alone() {
+    use caldav_portal::db::{Kind, NewTarget};
+
+    let db = db().await;
+    let account = db.upsert_account(&sub(), "c@example.com").await.unwrap();
+    let conn = db
+        .put_notion_connection(account, "tok", &username(), "W", "b")
+        .await
+        .unwrap();
+    let google = db
+        .put_google_connection(account, &sub(), "c@example.com", "1//refresh")
+        .await
+        .unwrap();
+    let database = format!("db-{}", sub());
+    let uri = format!("/calendars/u1/{}/", username());
+
+    db.claim_pair(account, conn, &database, "Work", into_caldav(&uri, "Work"))
+        .await
+        .unwrap()
+        .unwrap();
+    let gpair = db
+        .claim_pair(
+            account,
+            conn,
+            &database,
+            "Work",
+            NewTarget::Google {
+                connection_id: google,
+                calendar_id: format!("{}@group.calendar.google.com", username()),
+                name: "Personal".into(),
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+    db.release_pair(account, gpair).await.unwrap();
+
+    let left = db.pairs(account).await.unwrap();
+    assert_eq!(left.len(), 1, "got {left:?}");
+    assert_eq!(left[0].target.kind, Kind::CaldavCalendar);
+    assert_eq!(left[0].source.external_id, database);
+}
+
+/// A pair belongs to the account that made it.
+#[tokio::test]
+async fn a_pair_cannot_be_released_from_another_account() {
+    let db = db().await;
+    let mine = db.upsert_account(&sub(), "a@example.com").await.unwrap();
+    let theirs = db.upsert_account(&sub(), "b@example.com").await.unwrap();
+    let conn = db
+        .put_notion_connection(mine, "tok", &username(), "W", "b")
+        .await
+        .unwrap();
+    let uri = format!("/calendars/u1/{}/", username());
+    let pair = db
+        .claim_pair(
+            mine,
+            conn,
+            &format!("db-{}", sub()),
+            "Work",
+            into_caldav(&uri, "Work"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+    db.release_pair(theirs, pair).await.unwrap();
+    assert_eq!(
+        db.pairs(mine).await.unwrap().len(),
+        1,
+        "somebody else's id deleted this account's calendar"
+    );
+}
+
+/// Names refresh from the provider, and only when they changed.
+#[tokio::test]
+async fn a_renamed_google_calendar_catches_up() {
+    use caldav_portal::db::{Kind, NewTarget};
+
+    let db = db().await;
+    let account = db.upsert_account(&sub(), "r@example.com").await.unwrap();
+    let conn = db
+        .put_notion_connection(account, "tok", &username(), "W", "b")
+        .await
+        .unwrap();
+    let google = db
+        .put_google_connection(account, &sub(), "r@example.com", "1//refresh")
+        .await
+        .unwrap();
+    let calendar_id = format!("{}@group.calendar.google.com", username());
+    db.claim_pair(
+        account,
+        conn,
+        &format!("db-{}", sub()),
+        "Work",
+        NewTarget::Google {
+            connection_id: google,
+            calendar_id: calendar_id.clone(),
+            name: "Personal".into(),
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    db.refresh_resource_names(
+        account,
+        Kind::GoogleCalendar,
+        &[
+            (calendar_id.clone(), "Family".to_string()),
+            // A calendar this account has not linked. Listed by the picker,
+            // absent from `resource`, and must not become a row.
+            ("stranger@group.calendar.google.com".into(), "Nope".into()),
+        ],
+    )
+    .await
+    .unwrap();
+
+    let pairs = db.pairs(account).await.unwrap();
+    assert_eq!(pairs.len(), 1, "the refresh invented a row: {pairs:?}");
+    assert_eq!(pairs[0].target.display_name, "Family");
 }

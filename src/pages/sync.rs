@@ -59,7 +59,7 @@ pub async fn recent() -> Result<Option<Vec<CalendarLog>>, ServerFnError> {
     // with no events at all only appears in the second.
     let links = server
         .db
-        .links(account_id)
+        .pairs(account_id)
         .await
         .map_err(|e| ServerFnError::new(format!("could not list calendars: {e}")))?;
     let rows = server
@@ -93,9 +93,19 @@ pub async fn recent() -> Result<Option<Vec<CalendarLog>>, ServerFnError> {
         })
         .collect();
 
+    // Named by the calendar, keyed by it too. `sync_event.calendar_uri` is
+    // the destination's `external_id`, which is what the bridge files every
+    // row under.
     let order: Vec<(String, String)> = links
         .into_iter()
-        .map(|l| (l.display_name, l.destination.key().to_string()))
+        .map(|p| {
+            let name = if p.target.display_name.is_empty() {
+                p.source.display_name
+            } else {
+                p.target.display_name
+            };
+            (name, p.target.external_id)
+        })
         .collect();
     Ok(Some(group(&order, lines)))
 }

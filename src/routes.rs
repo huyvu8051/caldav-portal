@@ -491,12 +491,12 @@ async fn link_duplicated(
         Err(e) => return Err(e.to_string()),
     };
 
-    // A Google link has its destination already; nothing is created here and
-    // the CalDAV credential this function read is not used. The claim still
-    // goes through the same conflict target, so a replayed callback finds the
-    // link rather than making a second one.
+    // A Google destination already exists; nothing is created here and the
+    // CalDAV credential this function read is not used. The claim still goes
+    // through the same conflict target, so a replayed callback finds the
+    // pair rather than making a second one.
     if let Some(calendar_id) = google_calendar {
-        let Some((google_connection_id, _)) = server
+        let Some((google_connection_id, refresh_token)) = server
             .db
             .google_grant(account_id)
             .await
@@ -508,22 +508,35 @@ async fn link_duplicated(
         };
         let taken: Vec<String> = server
             .db
-            .links(account_id)
+            .pairs(account_id)
             .await
             .map_err(|e| e.to_string())?
             .into_iter()
-            .map(|l| l.display_name)
+            .map(|p| p.source.display_name)
             .collect();
         let title = unique_display_name(&db.title, &taken);
+        // The calendar's own name, resolved once, here.
+        //
+        // It is stored rather than fetched on every page view, which is the
+        // point of `resource.display_name`: /me used to call Google live to
+        // turn this id into a name and sat on a spinner until it answered.
+        // Falling back to the id leaves a row that is ugly rather than
+        // blank, and the picker's refresh corrects it on the next visit.
+        let name = google_calendar_name(server, &refresh_token, calendar_id)
+            .await
+            .unwrap_or_else(|| calendar_id.to_string());
         server
             .db
-            .claim_google_link(
+            .claim_pair(
                 account_id,
                 connection_id,
                 database_id,
                 &title,
-                google_connection_id,
-                calendar_id,
+                crate::db::NewTarget::Google {
+                    connection_id: google_connection_id,
+                    calendar_id: calendar_id.to_string(),
+                    name,
+                },
             )
             .await
             .map_err(|e| e.to_string())?;
@@ -543,20 +556,29 @@ async fn link_duplicated(
     // would leave the collision in every calendar client.
     let taken: Vec<String> = server
         .db
-        .links(account_id)
+        .pairs(account_id)
         .await
         .map_err(|e| e.to_string())?
         .into_iter()
-        .map(|l| l.display_name)
+        .map(|p| p.source.display_name)
         .collect();
     let title = unique_display_name(&db.title, &taken);
 
     // Claim first, create second -- the database decides a race, and the
-    // unique index on (account, database) makes a replayed callback find the
-    // link already there instead of making a second calendar.
-    let Some(link_id) = server
+    // unique index on (source, target kind) makes a replayed callback find
+    // the pair already there instead of making a second calendar.
+    let Some(pair_id) = server
         .db
-        .claim_link(account_id, connection_id, database_id, &title, &collection)
+        .claim_pair(
+            account_id,
+            connection_id,
+            database_id,
+            &title,
+            crate::db::NewTarget::Caldav {
+                collection: collection.clone(),
+                name: title.clone(),
+            },
+        )
         .await
         .map_err(|e| e.to_string())?
     else {
@@ -573,10 +595,34 @@ async fn link_duplicated(
         Decision::Release(message) => {
             // Released, or the row survives pointing at a collection that
             // does not exist and the unique index refuses every retry.
-            let _ = server.db.release_link(link_id).await;
+            let _ = server.db.release_pair(account_id, pair_id).await;
             Err(message)
         }
     }
+}
+
+/// One Google calendar's display name, for the row that is about to be made.
+///
+/// `None` for every failure, deliberately: a name is a label, and refusing to
+/// create a link because Google was slow to say what a calendar is called
+/// would trade the thing the user asked for against a cosmetic one. The
+/// caller falls back to the id.
+async fn google_calendar_name(
+    server: &crate::state::ServerState,
+    refresh_token: &str,
+    calendar_id: &str,
+) -> Option<String> {
+    let google = server.google.as_ref()?;
+    let token =
+        crate::google_api::access_token(refresh_token, &google.client_id, google.refresh_secret())
+            .await
+            .ok()?;
+    crate::google_api::calendars(&token)
+        .await
+        .ok()?
+        .into_iter()
+        .find(|c| c.id == calendar_id)
+        .map(|c| c.summary)
 }
 
 /// What to do with a claimed link once MKCALENDAR has answered.
@@ -841,9 +887,9 @@ async fn apply(state: &ServerState, customer: &str, status: &str, event: &str) {
 /// `XXXXXXXX-XXXX` -- and ids minted in one Notion workspace share far more
 /// than that. Three databases duplicated from one template came back as
 /// `4296a94a-90a6-8180...`, `4296a94a-90a6-81d3...` and a third alike, and
-/// all of them collapsed to `notion-4296a94a90a6`. `caldav_calendar_uri` is
-/// UNIQUE, so the second and third inserts collided; `claim_link` swallowed
-/// the violation and the callback reported success. One calendar, three
+/// all of them collapsed to `notion-4296a94a90a6`. A collection path is
+/// unique, so the second and third inserts collided; the claim swallowed the
+/// violation and the callback reported success. One calendar, three
 /// confirmations.
 ///
 /// Nobody types this. It is copied out of `/me` into a calendar client, and

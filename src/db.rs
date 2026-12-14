@@ -31,51 +31,128 @@ pub struct SyncEvent {
     pub calendar_uri: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LinkDestination {
-    Caldav { collection: String },
-    Google { calendar_id: String, email: String },
+/// What a resource is. The discriminator `resource.kind` carries, as a type.
+///
+/// The string forms are the values the CHECK constraint accepts, so they are
+/// written once here and nowhere else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    NotionDatabase,
+    CaldavCalendar,
+    GoogleCalendar,
 }
 
-impl LinkDestination {
-    /// The key everything the bridge stores is filed under -- `sync_cursor`,
-    /// `event_link`, `notion_target` are all keyed by it. The portal needs it
-    /// to read a link's sync log back.
-    pub fn key(&self) -> &str {
+impl Kind {
+    pub fn as_str(self) -> &'static str {
         match self {
-            LinkDestination::Caldav { collection } => collection,
-            LinkDestination::Google { calendar_id, .. } => calendar_id,
+            Kind::NotionDatabase => "notion_database",
+            Kind::CaldavCalendar => "caldav_calendar",
+            Kind::GoogleCalendar => "google_calendar",
+        }
+    }
+
+    /// Parses what the database holds.
+    ///
+    /// `None` for anything else, which the CHECK constraint makes
+    /// unreachable -- but reading an unknown kind as one of the three would
+    /// be worse than reading it as nothing.
+    pub fn parse(s: &str) -> Option<Kind> {
+        match s {
+            "notion_database" => Some(Kind::NotionDatabase),
+            "caldav_calendar" => Some(Kind::CaldavCalendar),
+            "google_calendar" => Some(Kind::GoogleCalendar),
+            _ => None,
         }
     }
 }
 
+/// One thing that can be synced, as the portal reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CalendarLink {
+pub struct Resource {
     pub id: i64,
+    pub kind: Kind,
+    /// The provider's own id: a Notion database id, a caldav-rs collection
+    /// path, or a Google calendar id.
+    ///
+    /// Also the key everything the bridge stores is filed under, when this is
+    /// a destination -- `sync_cursor`, `event_link` and `notion_target` are
+    /// all keyed by it.
+    pub external_id: String,
+    /// The name a person recognises, cached from the provider.
+    ///
+    /// Cached rather than fetched, which is the whole reason this table
+    /// exists: drawing a row used to mean a live call to Google just to turn
+    /// a calendar id into "Personal". May be stale; a stale name is a
+    /// smaller problem than a page that hangs on a third party.
     pub display_name: String,
-    /// Where this link writes.
-    ///
-    /// `Caldav` carries the collection path, shown as a full URL because
-    /// some clients cannot discover a calendar and have to be handed one.
-    /// `Google` carries the calendar id, which is not a URL anybody can
-    /// paste anywhere -- so the row says the account instead.
-    ///
-    /// An enum rather than two nullable fields because the database already
-    /// refuses to hold both or neither (`calendar_link_one_destination`),
-    /// and a pair of Options here would let code exist for a state the
-    /// database cannot produce.
-    pub destination: LinkDestination,
-    /// The Notion database this calendar is bound to, for the link that
-    /// opens it. `None` only for links made before duplication existed.
-    pub notion_database_id: Option<String>,
-    /// Which grant this calendar syncs through. Shown on `/me`: with two
-    /// calendars duplicated from one template the names match, and the ids
-    /// are the only thing that tells them apart.
+}
+
+/// One Notion database syncing into one calendar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncPair {
+    pub id: i64,
+    /// The Notion database events flow out of.
+    pub source: Resource,
+    /// The calendar they flow into. `kind` says which provider.
+    pub target: Resource,
+    /// Which Notion grant the source is reached through. Shown on `/me`:
+    /// with two databases duplicated from one template the names match, and
+    /// the connection is the only thing that tells them apart.
     pub notion_connection_id: i64,
     /// The workspace that grant was given in. "Connection 2" answers no
-    /// question anybody has; the workspace name answers the one they do --
-    /// why two calendars share a connection, and what revoking it costs.
+    /// question anybody has; the workspace answers the one they do -- why
+    /// two calendars share a connection, and what revoking it costs.
     pub notion_workspace_name: String,
+    /// The Google account the target lives in. `None` for a CalDAV target.
+    pub google_email: Option<String>,
+}
+
+/// A destination as it is being claimed, before it exists as a row.
+///
+/// The CalDAV arm carries no connection because a caldav-rs collection is
+/// reached with the account's own credential; the Google arm carries the
+/// grant it is reached through, which is what `resource_connection_matches_kind`
+/// requires.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NewTarget {
+    Caldav {
+        collection: String,
+        name: String,
+    },
+    Google {
+        connection_id: i64,
+        calendar_id: String,
+        name: String,
+    },
+}
+
+impl NewTarget {
+    fn kind(&self) -> Kind {
+        match self {
+            NewTarget::Caldav { .. } => Kind::CaldavCalendar,
+            NewTarget::Google { .. } => Kind::GoogleCalendar,
+        }
+    }
+
+    fn external_id(&self) -> &str {
+        match self {
+            NewTarget::Caldav { collection, .. } => collection,
+            NewTarget::Google { calendar_id, .. } => calendar_id,
+        }
+    }
+
+    fn name(&self) -> &str {
+        match self {
+            NewTarget::Caldav { name, .. } | NewTarget::Google { name, .. } => name,
+        }
+    }
+
+    fn google_connection_id(&self) -> Option<i64> {
+        match self {
+            NewTarget::Caldav { .. } => None,
+            NewTarget::Google { connection_id, .. } => Some(*connection_id),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,38 +191,14 @@ impl Db {
             .bind(0x6361_6c64_7061_7274_i64)
             .execute(&mut *tx)
             .await?;
-        // Concatenated rather than run as separate transactions: together they
-        // are one unit of "bring this database up to date", and a crash
-        // between two of them would leave a shape no code expects.
-        sqlx::raw_sql(concat!(
-            include_str!("../migrations/0001_init.sql"),
-            "\n",
-            include_str!("../migrations/0002_notion.sql"),
-            "\n",
-            include_str!("../migrations/0003_links.sql"),
-            "\n",
-            include_str!("../migrations/0004_logout.sql"),
-            "\n",
-            include_str!("../migrations/0005_duplicated.sql"),
-            "\n",
-            include_str!("../migrations/0006_cleanup.sql"),
-            "\n",
-            include_str!("../migrations/0007_intent.sql"),
-            "\n",
-            include_str!("../migrations/0008_password_lives_in_caldav.sql"),
-            "\n",
-            include_str!("../migrations/0009_billing.sql"),
-            "\n",
-            include_str!("../migrations/0010_a_link_has_a_database.sql"),
-            "\n",
-            include_str!("../migrations/0011_sync_event.sql"),
-            "\n",
-            include_str!("../migrations/0012_google.sql"),
-            "\n",
-            include_str!("../migrations/0013_google_pick.sql"),
-        ))
-        .execute(&mut *tx)
-        .await?;
+        // One file, because there is no deployed database to carry forward.
+        // Any later migration is concatenated here rather than run as its own
+        // transaction: together they are one unit of "bring this database up
+        // to date", and a crash between two of them would leave a shape no
+        // code expects.
+        sqlx::raw_sql(include_str!("../migrations/0001_schema.sql"))
+            .execute(&mut *tx)
+            .await?;
         tx.commit().await
     }
 
@@ -312,65 +365,143 @@ impl Db {
         Ok(row.map(|r| r.get("access_token")))
     }
 
-    /// Reserves a link before the calendar exists.
+    /// Claims a Notion database and a calendar, and the pair between them.
     ///
-    /// Inserted first, like `claim_credential`, and for the same reason: the
-    /// UNIQUE on `(account_id, notion_parent_page)` is what stops two tabs
-    /// from both creating a calendar for the same page, and a database is
-    /// the only thing that can decide that. `ON CONFLICT DO NOTHING` makes
-    /// "already linked" a value rather than an error to parse.
-    /// Reserves a link for a database Notion duplicated.
+    /// All three in one transaction, because a half-made link is worse than
+    /// none: a target resource with no pair would hold the CalDAV path
+    /// against every retry, and the unique index on that path is global.
     ///
-    /// `ON CONFLICT (account_id, notion_database_id) DO NOTHING`, so a
-    /// replayed callback -- a refresh, a double-tap -- finds the link
-    /// already there instead of making a second calendar for the same
-    /// database.
+    /// `None` means the pair already exists -- a replayed callback, a
+    /// refresh, a double-tap -- and the caller should stop rather than create
+    /// a calendar. That is `ON CONFLICT (source_id, target_kind)`, and the
+    /// conflict target is named rather than bare on purpose. Bare
+    /// `ON CONFLICT DO NOTHING` swallows *every* unique violation, so when
+    /// two different databases were aimed at one calendar the insert was
+    /// absorbed, `None` came back, and the caller read it as "already
+    /// linked" and reported success. Three connects, one calendar, three
+    /// confirmations. Any conflict that is not a replay is an error here,
+    /// which the callback reports.
     ///
-    /// The target is named, and that is the whole point of this comment.
-    /// Bare `ON CONFLICT DO NOTHING` swallows *every* unique violation, so
-    /// when two different databases produced the same collection URI the
-    /// insert was absorbed, `None` came back, and the caller read it as
-    /// "already linked" and told the user the calendar had been created.
-    /// Three connects, one calendar, three confirmations. Any conflict that
-    /// is not a replay is now an error, which the callback reports.
-    pub async fn claim_link(
+    /// The resources are upserted rather than inserted, so reconnecting a
+    /// database whose title changed in Notion updates the name instead of
+    /// failing on `(account_id, kind, external_id)`.
+    pub async fn claim_pair(
         &self,
         account_id: i64,
-        connection_id: i64,
-        database_id: &str,
-        display_name: &str,
-        calendar_uri: &str,
+        notion_connection_id: i64,
+        notion_database_id: &str,
+        notion_title: &str,
+        target: NewTarget,
     ) -> Result<Option<i64>> {
-        let row = sqlx::query(
-            "INSERT INTO calendar_link
-               (account_id, notion_connection_id, notion_database_id, display_name,
-                caldav_calendar_uri)
-             VALUES ($1, $2, $3, $4, $5)
-             ON CONFLICT (account_id, notion_database_id) DO NOTHING
+        let mut tx = self.pool.begin().await?;
+
+        let source_id: i64 = sqlx::query(
+            "INSERT INTO resource
+               (account_id, kind, external_id, display_name, notion_connection_id)
+             VALUES ($1, 'notion_database', $2, $3, $4)
+             ON CONFLICT (account_id, kind, external_id)
+             DO UPDATE SET display_name = EXCLUDED.display_name
              RETURNING id",
         )
         .bind(account_id)
-        .bind(connection_id)
-        .bind(database_id)
-        .bind(display_name)
-        .bind(calendar_uri)
-        .fetch_optional(&self.pool)
+        .bind(notion_database_id)
+        .bind(notion_title)
+        .bind(notion_connection_id)
+        .fetch_one(&mut *tx)
+        .await?
+        .get("id");
+
+        let target_id: i64 = sqlx::query(
+            "INSERT INTO resource
+               (account_id, kind, external_id, display_name, google_connection_id)
+             VALUES ($1, $2, $3, $4, $5)
+             ON CONFLICT (account_id, kind, external_id)
+             DO UPDATE SET display_name = EXCLUDED.display_name
+             RETURNING id",
+        )
+        .bind(account_id)
+        .bind(target.kind().as_str())
+        .bind(target.external_id())
+        .bind(target.name())
+        .bind(target.google_connection_id())
+        .fetch_one(&mut *tx)
+        .await?
+        .get("id");
+
+        let pair = sqlx::query(
+            "INSERT INTO sync_pair (account_id, source_id, target_id, target_kind)
+             VALUES ($1, $2, $3, $4)
+             ON CONFLICT (source_id, target_kind) DO NOTHING
+             RETURNING id",
+        )
+        .bind(account_id)
+        .bind(source_id)
+        .bind(target_id)
+        .bind(target.kind().as_str())
+        .fetch_optional(&mut *tx)
         .await?;
-        Ok(row.map(|r| r.get("id")))
+
+        match pair {
+            Some(row) => {
+                tx.commit().await?;
+                Ok(Some(row.get("id")))
+            }
+            // Rolled back, not committed-and-ignored. The two upserts above
+            // ran; keeping them would leave a calendar resource owned by
+            // nothing, and the global index on a CalDAV path would then
+            // refuse the retry that this `None` is telling the caller to
+            // skip.
+            None => {
+                tx.rollback().await?;
+                Ok(None)
+            }
+        }
     }
 
-    /// Undoes a claim whose calendar could not be created.
+    /// Removes a pair and the calendar it owned.
     ///
-    /// Without this a failed MKCALENDAR would leave a row pointing at a
-    /// collection that does not exist, and the UNIQUE constraint would then
-    /// refuse every retry -- the user would be permanently unable to link a
-    /// page because of one transient failure.
-    pub async fn release_link(&self, id: i64) -> Result<()> {
-        sqlx::query("DELETE FROM calendar_link WHERE id = $1")
-            .bind(id)
-            .execute(&self.pool)
+    /// The target goes with it. Not for the retry -- a surviving resource
+    /// would be upserted into and the pair would insert cleanly, so retries
+    /// work either way -- but because a resource with no pair is a row
+    /// claiming a calendar that may not exist, and `resource_caldav_path_is_global`
+    /// then reserves that collection path against every account, forever.
+    ///
+    /// The Notion database survives if anything else still syncs out of it.
+    /// Unlinking means "stop syncing this", and a database feeding two
+    /// calendars must not lose the other one.
+    ///
+    /// Scoped by account: an id alone would let anyone with a session delete
+    /// somebody else's calendar.
+    pub async fn release_pair(&self, account_id: i64, id: i64) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        let row = sqlx::query(
+            "DELETE FROM sync_pair WHERE id = $1 AND account_id = $2
+             RETURNING source_id, target_id",
+        )
+        .bind(id)
+        .bind(account_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(row) = row else {
+            tx.rollback().await?;
+            return Ok(());
+        };
+        let source_id: i64 = row.get("source_id");
+        let target_id: i64 = row.get("target_id");
+
+        sqlx::query("DELETE FROM resource WHERE id = $1")
+            .bind(target_id)
+            .execute(&mut *tx)
             .await?;
-        Ok(())
+        sqlx::query(
+            "DELETE FROM resource r
+              WHERE r.id = $1
+                AND NOT EXISTS (SELECT 1 FROM sync_pair p WHERE p.source_id = r.id)",
+        )
+        .bind(source_id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await
     }
 
     /// Recent sync activity, newest first, with its own allowance per
@@ -381,22 +512,31 @@ impl Db {
     /// nothing all day would look identical to one that does not exist.
     /// Telling those two apart is the reason this page is split up.
     ///
-    /// Joined through `calendar_link` rather than filtered on the URI alone:
-    /// a collection URI appears on anybody's `/me` and is not a secret, so
-    /// it is not an authorisation.
+    /// Joined through `sync_pair` rather than filtered on the URI alone: a
+    /// collection URI appears on anybody's `/me` and is not a secret, so it
+    /// is not an authorisation.
+    ///
+    /// The heading is the *calendar's* name now that one is stored, falling
+    /// back to the database's. The log is grouped by calendar, so the
+    /// calendar is what the heading should say.
     pub async fn sync_events(&self, account_id: i64, per_calendar: i64) -> Result<Vec<SyncEvent>> {
         let rows = sqlx::query(
             "SELECT at, direction, action, summary, detail, calendar_uri, display_name
                FROM (
                  SELECT e.at, e.direction, e.action, e.summary, e.detail,
-                        e.calendar_uri, l.display_name,
+                        e.calendar_uri,
+                        COALESCE(NULLIF(t.display_name, ''), s.display_name)
+                          AS display_name,
                         ROW_NUMBER() OVER (
                           PARTITION BY e.calendar_uri
                           ORDER BY e.at DESC, e.id DESC
                         ) AS rn
                    FROM sync_event e
-                   JOIN calendar_link l ON l.caldav_calendar_uri = e.calendar_uri
-                  WHERE l.account_id = $1
+                   JOIN resource  t ON t.external_id = e.calendar_uri
+                                   AND t.kind IN ('caldav_calendar', 'google_calendar')
+                   JOIN sync_pair p ON p.target_id = t.id
+                   JOIN resource  s ON s.id = p.source_id
+                  WHERE p.account_id = $1
                ) ranked
               WHERE rn <= $2
               ORDER BY at DESC, calendar_uri",
@@ -419,46 +559,98 @@ impl Db {
             .collect())
     }
 
-    pub async fn links(&self, account_id: i64) -> Result<Vec<CalendarLink>> {
+    /// Everything this account has linked, both ends named.
+    ///
+    /// Both names come out of the database. That is the difference the
+    /// resource table buys: rendering `/me` used to need a live call to
+    /// Google to turn a calendar id into a name, and the page sat on a
+    /// spinner until Google answered.
+    pub async fn pairs(&self, account_id: i64) -> Result<Vec<SyncPair>> {
         let rows = sqlx::query(
-            "SELECT l.id, l.display_name, l.caldav_calendar_uri, l.notion_database_id,
-                    l.notion_connection_id, c.workspace_name,
-                    l.google_calendar_id, g.email AS google_email
-             FROM calendar_link l
-             JOIN notion_connection c ON c.id = l.notion_connection_id
-             LEFT JOIN google_connection g ON g.id = l.google_connection_id
-             WHERE l.account_id = $1 ORDER BY l.created_at",
+            "SELECT p.id,
+                    s.id AS source_id, s.external_id AS source_external_id,
+                    s.display_name AS source_name, s.notion_connection_id,
+                    nc.workspace_name,
+                    t.id AS target_id, t.kind AS target_kind,
+                    t.external_id AS target_external_id,
+                    t.display_name AS target_name,
+                    gc.email AS google_email
+               FROM sync_pair p
+               JOIN resource s ON s.id = p.source_id
+               JOIN resource t ON t.id = p.target_id
+               JOIN notion_connection nc ON nc.id = s.notion_connection_id
+               LEFT JOIN google_connection gc ON gc.id = t.google_connection_id
+              WHERE p.account_id = $1
+              ORDER BY p.created_at, p.id",
         )
         .bind(account_id)
         .fetch_all(&self.pool)
         .await?;
         Ok(rows
             .into_iter()
-            .map(|r| CalendarLink {
-                id: r.get("id"),
-                display_name: r.get("display_name"),
-                // The CHECK constraint guarantees exactly one is set, so the
-                // fallback is unreachable rather than a default. Reading the
-                // CalDAV column as a plain String would panic on a Google
-                // row, which is how this was found.
-                destination: match r.get::<Option<String>, _>("google_calendar_id") {
-                    Some(calendar_id) => LinkDestination::Google {
-                        calendar_id,
-                        email: r
-                            .get::<Option<String>, _>("google_email")
-                            .unwrap_or_default(),
+            .filter_map(|r| {
+                // The composite foreign key makes an unparseable kind
+                // unreachable; dropping the row rather than defaulting it is
+                // what keeps that true if it ever stops being.
+                let target_kind = Kind::parse(r.get("target_kind"))?;
+                Some(SyncPair {
+                    id: r.get("id"),
+                    source: Resource {
+                        id: r.get("source_id"),
+                        kind: Kind::NotionDatabase,
+                        external_id: r.get("source_external_id"),
+                        display_name: r.get("source_name"),
                     },
-                    None => LinkDestination::Caldav {
-                        collection: r
-                            .get::<Option<String>, _>("caldav_calendar_uri")
-                            .unwrap_or_default(),
+                    target: Resource {
+                        id: r.get("target_id"),
+                        kind: target_kind,
+                        external_id: r.get("target_external_id"),
+                        display_name: r.get("target_name"),
                     },
-                },
-                notion_database_id: r.get("notion_database_id"),
-                notion_connection_id: r.get("notion_connection_id"),
-                notion_workspace_name: r.get("workspace_name"),
+                    notion_connection_id: r.get("notion_connection_id"),
+                    notion_workspace_name: r.get("workspace_name"),
+                    google_email: r.get("google_email"),
+                })
             })
             .collect())
+    }
+
+    /// Writes back names the provider has just told us.
+    ///
+    /// Called where the portal has a provider's list in hand anyway -- the
+    /// Google picker -- so a calendar renamed in Google catches up without a
+    /// request made for that purpose. The cache is allowed to be stale; it is
+    /// not allowed to cost a round trip per page view.
+    ///
+    /// `r.display_name <> v.name` so a page load that changes nothing writes
+    /// nothing.
+    pub async fn refresh_resource_names(
+        &self,
+        account_id: i64,
+        kind: Kind,
+        named: &[(String, String)],
+    ) -> Result<()> {
+        if named.is_empty() {
+            return Ok(());
+        }
+        let ids: Vec<String> = named.iter().map(|(id, _)| id.clone()).collect();
+        let names: Vec<String> = named.iter().map(|(_, name)| name.clone()).collect();
+        sqlx::query(
+            "UPDATE resource r SET display_name = v.name
+               FROM (SELECT unnest($3::text[]) AS external_id,
+                            unnest($4::text[]) AS name) v
+              WHERE r.account_id = $1
+                AND r.kind = $2
+                AND r.external_id = v.external_id
+                AND r.display_name <> v.name",
+        )
+        .bind(account_id)
+        .bind(kind.as_str())
+        .bind(&ids)
+        .bind(&names)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     // ---- Google connections ----
@@ -585,42 +777,6 @@ impl Db {
                 r.get("google_calendar_id"),
             )
         }))
-    }
-
-    /// Claims a link whose destination is a Google calendar.
-    ///
-    /// The conflict target is the same as `claim_link`'s and for the same
-    /// reason: a replayed callback must find the link already there rather
-    /// than make a second one for the same Notion database. The partial
-    /// unique index on the Google destination catches the other direction --
-    /// two databases aimed at one calendar -- as an error rather than
-    /// swallowing it.
-    pub async fn claim_google_link(
-        &self,
-        account_id: i64,
-        connection_id: i64,
-        database_id: &str,
-        display_name: &str,
-        google_connection_id: i64,
-        google_calendar_id: &str,
-    ) -> Result<Option<i64>> {
-        let row = sqlx::query(
-            "INSERT INTO calendar_link
-               (account_id, notion_connection_id, notion_database_id, display_name,
-                google_connection_id, google_calendar_id)
-             VALUES ($1, $2, $3, $4, $5, $6)
-             ON CONFLICT (account_id, notion_database_id) DO NOTHING
-             RETURNING id",
-        )
-        .bind(account_id)
-        .bind(connection_id)
-        .bind(database_id)
-        .bind(display_name)
-        .bind(google_connection_id)
-        .bind(google_calendar_id)
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(row.map(|r| r.get("id")))
     }
 
     /// The Google grant to write with, for an account that has one.

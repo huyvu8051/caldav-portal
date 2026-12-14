@@ -30,8 +30,9 @@ fn sub() -> String {
 }
 
 fn uri() -> String {
-    // Generated: `caldav_calendar_uri` is UNIQUE and a literal collides with
-    // this test's own previous run.
+    // Generated: a collection path is unique across the whole install
+    // (`resource_caldav_path_is_global`), so a literal collides with this
+    // test's own previous run.
     format!(
         "/calendars/u1/{}/",
         &caldav_portal::oidc::random_token()[..16]
@@ -53,6 +54,16 @@ async fn event(pool: &PgPool, calendar_uri: &str, summary: &str, minutes_ago: i6
     .expect("insert fixture");
 }
 
+/// A CalDAV destination. The calendar is named after the database, as the
+/// real caller does -- `sync_events` reads the calendar's name for its
+/// heading and falls back to the database's only when it is blank.
+fn into_caldav(uri: &str, name: &str) -> caldav_portal::db::NewTarget {
+    caldav_portal::db::NewTarget::Caldav {
+        collection: uri.to_string(),
+        name: name.to_string(),
+    }
+}
+
 #[tokio::test]
 async fn a_busy_calendar_does_not_crowd_out_a_quiet_one() {
     let (db, pool) = db().await;
@@ -63,11 +74,11 @@ async fn a_busy_calendar_does_not_crowd_out_a_quiet_one() {
         .unwrap();
 
     let (busy, quiet) = (uri(), uri());
-    db.claim_link(account, conn, &sub(), "Busy", &busy)
+    db.claim_pair(account, conn, &sub(), "Busy", into_caldav(&busy, "Busy"))
         .await
         .unwrap()
         .expect("busy link");
-    db.claim_link(account, conn, &sub(), "Quiet", &quiet)
+    db.claim_pair(account, conn, &sub(), "Quiet", into_caldav(&quiet, "Quiet"))
         .await
         .unwrap()
         .expect("quiet link");
@@ -112,16 +123,22 @@ async fn another_accounts_activity_is_not_visible() {
         .await
         .unwrap();
     let their_uri = uri();
-    db.claim_link(theirs, their_conn, &sub(), "Theirs", &their_uri)
-        .await
-        .unwrap()
-        .expect("their link");
+    db.claim_pair(
+        theirs,
+        their_conn,
+        &sub(),
+        "Theirs",
+        into_caldav(&their_uri, "Theirs"),
+    )
+    .await
+    .unwrap()
+    .expect("their link");
     event(&pool, &their_uri, "not mine", 0).await;
 
     let rows = db.sync_events(mine, 50).await.unwrap();
     assert!(
         rows.is_empty(),
-        "the join through calendar_link is what scopes this, so it has to bite"
+        "the join through sync_pair is what scopes this, so it has to bite"
     );
 }
 
@@ -149,7 +166,7 @@ async fn the_name_and_the_collection_both_come_back() {
         .await
         .unwrap();
     let u = uri();
-    db.claim_link(account, conn, &sub(), "Work", &u)
+    db.claim_pair(account, conn, &sub(), "Work", into_caldav(&u, "Work"))
         .await
         .unwrap()
         .expect("link");
