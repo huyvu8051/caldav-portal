@@ -1276,61 +1276,60 @@ fn LinkList(
 fn google_picker() -> impl IntoView {
     let calendars = Resource::new(|| (), |_| my_google_calendars());
     view! {
-        <Suspense fallback=|| view! { <p class="text-caption text-ink-48">"Loading calendars…"</p> }>
-            {move || Suspend::new(async move {
-                match calendars.await {
-                    Err(e) => view! {
-                        <p class="text-caption text-danger">{format!("Could not read your calendars: {e}")}</p>
-                    }.into_any(),
-                    Ok(cs) if cs.is_empty() => view! {
-                        // Not an error: an account whose every calendar is
-                        // read-only has nothing to pick, and saying which is
-                        // kinder than an empty box.
-                        <p class="text-caption text-ink-48">
-                            "No calendars you can write to."
-                        </p>
-                    }.into_any(),
-                    Ok(cs) => view! {
-                        <p class="text-caption text-ink-48 mb-2">
-                            "Or add one into a Google calendar:"
-                        </p>
-                        <ul class="flex flex-col gap-2">
-                            {cs.into_iter().map(|c| {
-                                let href = c.connect_href;
-                                view! {
-                                    <li>
-                                        // The chevron, and the colour on the
-                                        // name, are what say "this is a
-                                        // button". Without them the row is a
-                                        // bordered box that happens to be a
-                                        // link, and somebody reads it as a
-                                        // list of calendars they already have
-                                        // -- which is what happened the first
-                                        // time this was looked at.
-                                        <a
-                                            href=href
-                                            data-testid="pick-google-calendar"
-                                            class="w-full h-11 px-4 inline-flex items-center justify-between gap-2
+            <Suspense fallback=|| view! { <p class="text-caption text-ink-48">"Loading calendars…"</p> }>
+                {move || Suspend::new(async move {
+                    match calendars.await {
+                        Err(e) => view! {
+                            <p class="text-caption text-danger">{format!("Could not read your calendars: {e}")}</p>
+                        }.into_any(),
+                        Ok(cs) if cs.is_empty() => view! {
+                            // Not an error: an account whose every calendar is
+                            // read-only has nothing to pick, and saying which is
+                            // kinder than an empty box.
+                            <p class="text-caption text-ink-48">
+                                "No calendars you can write to."
+                            </p>
+                        }.into_any(),
+                        Ok(cs) => view! {
+                            <p class="text-caption text-ink-48 mb-2">
+                                "Or add one into a Google calendar:"
+                            </p>
+                            <ul class="flex flex-col gap-2">
+                                {cs.into_iter().map(|c| {
+                                    let href = c.connect_href;
+                                    view! {
+                                        <li>
+    <ServerLink
+                                                href=href
+                                                testid="pick-google-calendar"
+                                                class="w-full h-11 px-4 inline-flex items-center justify-between gap-2
                                                    rounded-xl border border-hairline no-underline
                                                    hover:bg-canvas-subtle"
-                                        >
-                                            <span class="text-body text-action truncate">{c.summary}</span>
-                                            <span class="inline-flex items-center gap-2 shrink-0">
-                                                <Show when=move || c.primary>
-                                                    <span class="text-caption text-ink-48">"primary"</span>
-                                                </Show>
-                                                <span aria-hidden="true" class="text-ink-48">"\u{203a}"</span>
-                                            </span>
-                                        </a>
-                                    </li>
-                                }
-                            }).collect_view()}
-                        </ul>
-                    }.into_any(),
-                }
-            })}
-        </Suspense>
-    }
+                                            >
+                                                // The chevron, and the colour on
+                                                // the name, are what say "this is
+                                                // a button". Without them the row
+                                                // is a bordered box that happens
+                                                // to be a link, and somebody
+                                                // reads it as a list of calendars
+                                                // they already have.
+                                                <span class="text-body text-action truncate">{c.summary}</span>
+                                                <span class="inline-flex items-center gap-2 shrink-0">
+                                                    <Show when=move || c.primary>
+                                                        <span class="text-caption text-ink-48">"primary"</span>
+                                                    </Show>
+                                                    <span aria-hidden="true" class="text-ink-48">"\u{203a}"</span>
+                                                </span>
+                                            </ServerLink>
+                                        </li>
+                                    }
+                                }).collect_view()}
+                            </ul>
+                        }.into_any(),
+                    }
+                })}
+            </Suspense>
+        }
 }
 
 /// The Google account row.

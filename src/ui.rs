@@ -205,10 +205,19 @@ pub fn PendingIconButton(
 #[component]
 pub fn ServerLink(
     #[prop(into)] href: String,
-    #[prop(into)] label: String,
+    #[prop(optional, into)] label: String,
     #[prop(into)] class: String,
     #[prop(optional, into)] testid: String,
     #[prop(optional)] button: bool,
+    /// Richer contents than a label, for a row that needs more than one
+    /// piece -- a name, a badge, a chevron.
+    ///
+    /// Here rather than in a second component, and certainly rather than in
+    /// a hand-written anchor: `rel="external"` is the entire point of this
+    /// type, and an anchor that forgets it renders a page saying "Not found"
+    /// while every test stays green. That has now happened twice.
+    #[prop(optional)]
+    children: Option<Children>,
 ) -> impl IntoView {
     view! {
         <a
@@ -218,7 +227,10 @@ pub fn ServerLink(
             role=move || if button { "button" } else { "link" }
             class=class
         >
-            {label}
+            {match children {
+                Some(c) => c().into_any(),
+                None => label.into_any(),
+            }}
         </a>
     }
 }

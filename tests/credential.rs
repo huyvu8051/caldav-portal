@@ -356,7 +356,14 @@ async fn a_connection_token_is_not_readable_across_accounts() {
 /// is why the check is on the source.
 #[test]
 fn server_routes_are_only_linked_through_server_link() {
-    const SERVER_ROUTES: [&str; 4] = ["/signin", "/signout", "/notion/connect", "/notion/callback"];
+    const SERVER_ROUTES: [&str; 6] = [
+        "/signin",
+        "/signout",
+        "/notion/connect",
+        "/notion/callback",
+        "/google/connect",
+        "/google/callback",
+    ];
     let mut offenders = Vec::new();
 
     for entry in std::fs::read_dir("src/pages").expect("src/pages") {
@@ -390,6 +397,61 @@ fn server_routes_are_only_linked_through_server_link() {
                     ));
                 }
             }
+        }
+    }
+
+    // A second pass, for the gap the first one has. The check above looks
+    // for the route spelled out beside the anchor; an `href=some_variable`
+    // never spells anything, so an anchor whose target is computed slipped
+    // through. That is exactly how `/notion/connect?google_calendar=...`
+    // shipped as a raw anchor and rendered "Not found".
+    //
+    // Two things this pass had to learn, both from its own false positives:
+    //
+    //  - Scan to the end of the opening tag rather than a fixed number of
+    //    characters. The first spelling read 400 chars and flagged an anchor
+    //    whose `rel="external"` sat behind a long comment.
+    //  - `target="_blank"` is an exemption, not an oversight. leptos_router
+    //    leaves those alone, which is why the Notion link is allowed to carry
+    //    `rel="noopener noreferrer"` instead.
+    for entry in std::fs::read_dir("src/pages").expect("src/pages") {
+        let path = entry.expect("entry").path();
+        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+            continue;
+        }
+        let src = std::fs::read_to_string(&path).expect("read");
+        for (i, _) in src.match_indices("<a") {
+            if !src[i + 2..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_whitespace())
+            {
+                continue;
+            }
+            let Some(end) = src[i..].find('>') else {
+                continue;
+            };
+            // Comments inside the tag are prose, not attributes, and the
+            // word "external" appears in plenty of them.
+            let tag: String = src[i..i + end]
+                .lines()
+                .map(|l| match l.find("//") {
+                    Some(c) => &l[..c],
+                    None => l,
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            let Some(h) = tag.find("href=") else { continue };
+            if tag[h + "href=".len()..].starts_with('"') {
+                continue;
+            }
+            if tag.contains("rel=\"external\"") || tag.contains("target=\"_blank\"") {
+                continue;
+            }
+            offenders.push(format!(
+                "{}: <a> with a computed href, no rel=external and no target=_blank",
+                path.display()
+            ));
         }
     }
 
