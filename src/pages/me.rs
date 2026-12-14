@@ -29,9 +29,16 @@ pub struct CalendarLink {
 /// One Google calendar, as the picker needs it.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct GoogleCalendar {
-    pub id: String,
     pub summary: String,
     pub primary: bool,
+    /// Where picking this one goes, built on the server.
+    ///
+    /// The id is not sent separately and the client does not encode it. A
+    /// calendar id is an email address -- `@` and `.` at least -- and the
+    /// percent-encoder that handles it lives in `notion_oauth`, which is
+    /// server-only. Copying it here to use on both sides is exactly the
+    /// second copy that file warns drifts from the first.
+    pub connect_href: String,
 }
 
 /// A connected Google account, as the page needs it.
@@ -423,7 +430,10 @@ pub async fn my_google_calendars() -> Result<Vec<GoogleCalendar>, ServerFnError>
         .map_err(|e| ServerFnError::new(format!("google calendars: {e}")))?
         .into_iter()
         .map(|c| GoogleCalendar {
-            id: c.id,
+            connect_href: format!(
+                "/notion/connect?google_calendar={}",
+                crate::notion_oauth::urlencode(&c.id),
+            ),
             summary: c.summary,
             primary: c.primary,
         })
@@ -1237,10 +1247,7 @@ fn google_picker() -> impl IntoView {
                         </p>
                         <ul class="flex flex-col gap-2">
                             {cs.into_iter().map(|c| {
-                                let href = format!(
-                                    "/notion/connect?google_calendar={}",
-                                    crate::notion_oauth::urlencode(&c.id),
-                                );
+                                let href = c.connect_href;
                                 view! {
                                     <li>
                                         <a

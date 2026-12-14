@@ -17,11 +17,13 @@ pub mod caldav_client;
 pub mod db;
 #[cfg(feature = "ssr")]
 pub mod google_api;
+#[cfg(feature = "ssr")]
 pub mod google_oauth;
 #[cfg(feature = "ssr")]
 pub mod mobileconfig;
 #[cfg(feature = "ssr")]
 pub mod notion_api;
+#[cfg(feature = "ssr")]
 pub mod notion_oauth;
 #[cfg(feature = "ssr")]
 pub mod oidc;
