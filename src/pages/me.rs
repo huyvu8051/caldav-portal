@@ -1292,22 +1292,35 @@ fn google_picker() -> impl IntoView {
                     }.into_any(),
                     Ok(cs) => view! {
                         <p class="text-caption text-ink-48 mb-2">
-                            "Sync a Notion database into:"
+                            "Or add one into a Google calendar:"
                         </p>
                         <ul class="flex flex-col gap-2">
                             {cs.into_iter().map(|c| {
                                 let href = c.connect_href;
                                 view! {
                                     <li>
+                                        // The chevron, and the colour on the
+                                        // name, are what say "this is a
+                                        // button". Without them the row is a
+                                        // bordered box that happens to be a
+                                        // link, and somebody reads it as a
+                                        // list of calendars they already have
+                                        // -- which is what happened the first
+                                        // time this was looked at.
                                         <a
                                             href=href
-                                            class="w-full h-11 px-4 inline-flex items-center justify-between
-                                                   rounded-xl border border-hairline no-underline text-body"
+                                            data-testid="pick-google-calendar"
+                                            class="w-full h-11 px-4 inline-flex items-center justify-between gap-2
+                                                   rounded-xl border border-hairline no-underline
+                                                   hover:bg-canvas-subtle"
                                         >
-                                            <span>{c.summary}</span>
-                                            <Show when=move || c.primary>
-                                                <span class="text-caption text-ink-48">"primary"</span>
-                                            </Show>
+                                            <span class="text-body text-action truncate">{c.summary}</span>
+                                            <span class="inline-flex items-center gap-2 shrink-0">
+                                                <Show when=move || c.primary>
+                                                    <span class="text-caption text-ink-48">"primary"</span>
+                                                </Show>
+                                                <span aria-hidden="true" class="text-ink-48">"\u{203a}"</span>
+                                            </span>
                                         </a>
                                     </li>
                                 }
