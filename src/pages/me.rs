@@ -985,11 +985,19 @@ pub async fn connect_sync(source_id: i64, target_id: i64) -> Result<Credentials,
     let Some((server, account_id)) = session().await? else {
         return Err(ServerFnError::new("not signed in"));
     };
-    server
+    // `None` means the row was already there. Returning the page unchanged
+    // would redraw something identical, which is indistinguishable from a
+    // button that did nothing -- the failure this whole page has kept
+    // running into.
+    if server
         .db
         .pair_resources(account_id, source_id, target_id)
         .await
-        .map_err(|e| ServerFnError::new(format!("could not connect those: {e}")))?;
+        .map_err(|e| ServerFnError::new(format!("could not connect those: {e}")))?
+        .is_none()
+    {
+        return Err(ServerFnError::new("those two are already connected"));
+    }
     fresh(&server, account_id).await
 }
 
@@ -1135,28 +1143,37 @@ pub fn Me() -> impl IntoView {
                     Err(e) => view! { <ErrorBox message=e.to_string()/> }.into_any(),
                     Ok(None) => view! { <SignedOut/> }.into_any(),
                     Ok(Some(c)) => {
-                        // Every action answers with a whole Credentials, so
-                        // the card shows whichever ran *last* rather than
-                        // whichever is checked first here. Taking one
-                        // unconditionally would make a later action appear
-                        // to do nothing for anyone who had used an earlier
-                        // one in the same visit -- the page would keep the
-                        // stale answer until a reload.
+                        // Every action answers with a whole Credentials, and
+                        // the card has to show whichever *finished* last.
+                        //
+                        // Comparing `version()` across the actions is what
+                        // this used to do, and it is wrong: each Action
+                        // counts its own dispatches, so three removals and
+                        // then one connect compares 3 against 1 and the page
+                        // redraws the state from before the connect. The
+                        // row went into the database and the screen did not
+                        // move -- which reads as a dead button.
+                        //
+                        // One signal, written by whichever action completed.
+                        // Effects fire in completion order, so the last
+                        // write is the newest answer by construction rather
+                        // than by arithmetic on unrelated counters.
+                        let newest = RwSignal::new(None::<Credentials>);
+                        for value in [
+                            rotated,
+                            drop_sync.value(),
+                            drop_resource.value(),
+                            new_calendar.value(),
+                            link_up.value(),
+                        ] {
+                            Effect::new(move |_| {
+                                if let Some(Ok(fresh)) = value.get() {
+                                    newest.set(Some(fresh));
+                                }
+                            });
+                        }
                         let shown = Signal::derive(move || {
-                            let versions = [
-                                (rotate.version().get(), rotated.get()),
-                                (drop_sync.version().get(), drop_sync.value().get()),
-                                (drop_resource.version().get(), drop_resource.value().get()),
-                                (new_calendar.version().get(), new_calendar.value().get()),
-                                (link_up.version().get(), link_up.value().get()),
-                            ];
-                            versions
-                                .into_iter()
-                                .filter(|(v, _)| *v > 0)
-                                .max_by_key(|(v, _)| *v)
-                                .and_then(|(_, r)| r)
-                                .and_then(|r| r.ok())
-                                .unwrap_or_else(|| c.clone())
+                            newest.get().unwrap_or_else(|| c.clone())
                         });
                         view! {
                             <CredentialCard
@@ -1472,7 +1489,21 @@ where
                             .value()
                             .get()
                             .and_then(|r| r.err())
-                            .map(|e| format!("{what}: {e}"))
+                            // `ServerFnError`'s Display prefixes every
+                            // message with "error running server function:",
+                            // which is true and is not for the reader --
+                            // "They were not connected: error running server
+                            // function: those two are already connected" is
+                            // one sentence of ours wrapped around one of
+                            // theirs. The prefix is stripped where it is
+                            // shown rather than avoided at every call site.
+                            .map(|e| {
+                                let e = e.to_string();
+                                let bare = e
+                                    .strip_prefix("error running server function: ")
+                                    .unwrap_or(&e);
+                                format!("{what}: {bare}")
+                            })
                             .unwrap_or_default()
                     }
                 }
@@ -2102,8 +2133,13 @@ fn SyncTable(
                             <option value=c.id.to_string()>{c.label.clone()}</option>
                         </For>
                     </select>
+                    // Disabled until both are chosen, rather than silently
+                    // doing nothing on click. The guard inside stays as
+                    // well -- the disabled state is what the person sees,
+                    // the check is what makes a stale signal harmless.
                     <PendingButton
                         pending=link_up.pending()
+                        disabled=Signal::derive(move || source.get() == 0 || target.get() == 0)
                         label="Connect"
                         busy="Connecting"
                         testid="connect-sync"
