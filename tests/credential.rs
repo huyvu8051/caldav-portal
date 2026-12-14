@@ -305,7 +305,7 @@ async fn a_failed_calendar_creation_does_not_lock_the_page_out() {
         .await
         .unwrap()
         .expect("the first claim wins");
-    db.release_pair(id, first).await.unwrap();
+    db.rollback_claim(id, first).await.unwrap();
 
     let again = db
         .claim_pair(id, conn, &page, "Work", into_caldav(&uri, "Work"))
@@ -671,36 +671,88 @@ mod the_schema_refuses {
         drop_schema(&schema).await;
     }
 
-    /// A calendar receives from one database, not two.
+    /// A calendar can be filled by two sources, and exactly one of them
+    /// carries the direction back out of it.
     ///
-    /// Replaces `caldav_calendar_uri UNIQUE` and the partial index the
-    /// Google destination had. Two sources writing one calendar would have
-    /// them overwriting each other's events.
+    /// The first half is the feature; the second is what makes it safe. With
+    /// two sources importing a hand-made calendar event, the
+    /// calendar-to-source pass would run twice and make two copies -- and
+    /// "which source does a hand-made event belong to" is a question the
+    /// data cannot answer. `sync_pair_inbox` settles it by letting exactly
+    /// one sync per calendar carry that direction.
     #[tokio::test]
-    async fn one_calendar_cannot_receive_from_two_databases() {
+    async fn a_calendar_takes_two_sources_but_one_inbox() {
         let (_db, raw, schema) = scoped().await;
         fixture(&raw).await;
         sqlx::raw_sql(
             "INSERT INTO resource (account_id, kind, external_id, display_name, notion_connection_id)
                   SELECT a.id, 'notion_database', 'db-2', 'Other', c.id
                     FROM account a JOIN notion_connection c ON c.account_id = a.id;
-             INSERT INTO sync_pair (account_id, source_id, target_id, target_kind)
-                  SELECT d.account_id, d.id, g.id, 'google_calendar'
+             INSERT INTO sync_pair
+               (account_id, source_id, source_kind, target_id, target_kind, receives_new)
+                  SELECT d.account_id, d.id, 'notion_database', g.id, 'google_calendar', true
                     FROM resource d, resource g
                    WHERE d.external_id = 'db-1' AND g.kind = 'google_calendar';",
         )
         .execute(&raw)
         .await
         .unwrap();
-        let err = sqlx::raw_sql(
-            "INSERT INTO sync_pair (account_id, source_id, target_id, target_kind)
-                  SELECT d.account_id, d.id, g.id, 'google_calendar'
+
+        // A second source on the same calendar, push-only. Allowed.
+        sqlx::raw_sql(
+            "INSERT INTO sync_pair
+               (account_id, source_id, source_kind, target_id, target_kind, receives_new)
+                  SELECT d.account_id, d.id, 'notion_database', g.id, 'google_calendar', false
                     FROM resource d, resource g
                    WHERE d.external_id = 'db-2' AND g.kind = 'google_calendar';",
         )
         .execute(&raw)
+        .await
+        .expect("a calendar must be fillable by two sources");
+
+        // A second *inbox* on the same calendar. Refused.
+        let err = sqlx::raw_sql(
+            "UPDATE sync_pair SET receives_new = true
+              WHERE source_id = (SELECT id FROM resource WHERE external_id = 'db-2');",
+        )
+        .execute(&raw)
         .await;
-        assert!(err.is_err(), "two databases landed on one calendar");
+        assert!(err.is_err(), "one calendar ended up with two inboxes");
+        drop_schema(&schema).await;
+    }
+
+    /// The same two things connected twice is one sync, not two.
+    #[tokio::test]
+    async fn the_same_pair_cannot_be_recorded_twice() {
+        let (_db, raw, schema) = scoped().await;
+        fixture(&raw).await;
+        let twice = "INSERT INTO sync_pair
+               (account_id, source_id, source_kind, target_id, target_kind, receives_new)
+                  SELECT d.account_id, d.id, 'notion_database', g.id, 'google_calendar', false
+                    FROM resource d, resource g
+                   WHERE d.kind = 'notion_database' AND g.kind = 'google_calendar';";
+        sqlx::raw_sql(twice).execute(&raw).await.unwrap();
+        assert!(
+            sqlx::raw_sql(twice).execute(&raw).await.is_err(),
+            "two cursors over one stream"
+        );
+        drop_schema(&schema).await;
+    }
+
+    /// A resource syncing with itself is a loop with no base case.
+    #[tokio::test]
+    async fn a_resource_cannot_sync_with_itself() {
+        let (_db, raw, schema) = scoped().await;
+        fixture(&raw).await;
+        let err = sqlx::raw_sql(
+            "INSERT INTO sync_pair
+               (account_id, source_id, source_kind, target_id, target_kind)
+                  SELECT g.account_id, g.id, 'google_calendar', g.id, 'google_calendar'
+                    FROM resource g WHERE g.kind = 'google_calendar';",
+        )
+        .execute(&raw)
+        .await;
+        assert!(err.is_err(), "a calendar was connected to itself");
         drop_schema(&schema).await;
     }
 
@@ -742,20 +794,21 @@ mod the_schema_refuses {
     }
 }
 
-/// A collision that is not a replay must not be absorbed.
+/// Two databases on one collection path is now a feature, not a collision.
+///
+/// It used to be the bug this test was written for: three databases
+/// duplicated from one Notion template produced ids sharing their first
+/// thirteen characters, the slug truncated to twelve, and all three landed
+/// on one URI. `ON CONFLICT DO NOTHING` with no target swallowed the second
+/// and third, the caller read `None` as "already linked", and reported
+/// success three times for one calendar.
+///
+/// The slug carries the whole id now, and a calendar filled by two sources
+/// is something the model means rather than something it suffered. What has
+/// to survive from that bug is the *named* conflict target: it is still
+/// `(source_id, target_id)`, so a replay is absorbed and nothing else is.
 #[tokio::test]
-async fn two_databases_landing_on_one_uri_is_an_error_not_a_shrug() {
-    // What this stands for: three Notion databases duplicated from one
-    // template came back with ids sharing their first thirteen characters,
-    // the slug truncated to twelve, and all three produced the same
-    // collection URI. `ON CONFLICT DO NOTHING` with no target swallowed the
-    // second and third inserts, the claim answered None, and the caller
-    // read None as "already linked" and told the user the calendar had been
-    // created. Three connects, one calendar, three confirmations.
-    //
-    // The slug now carries the whole id so the collision is gone, but the
-    // swallowing is the part that made it silent, and it would have hidden
-    // the next cause just as well.
+async fn two_databases_can_share_one_calendar() {
     let db = db().await;
     let id = db.upsert_account(&sub(), "a@example.com").await.unwrap();
     let conn = db
@@ -775,22 +828,32 @@ async fn two_databases_landing_on_one_uri_is_an_error_not_a_shrug() {
     .unwrap()
     .expect("the first claim wins");
 
-    // A *different* database, same URI. `UNIQUE (target_id)` is what catches
-    // it now -- the conflict target names the source, so this is not a
-    // replay and must not be absorbed as one.
+    // A *different* database, same calendar.
     let second = db
         .claim_pair(
             id,
             conn,
             &format!("db-{}", sub()),
-            "Work",
+            "Other",
             into_caldav(&uri, "Work"),
         )
-        .await;
-    assert!(
-        second.is_err(),
-        "a second database on the same URI came back as success: {second:?}"
-    );
+        .await
+        .unwrap()
+        .expect("a second source on one calendar is allowed");
+
+    let pairs = db.pairs(id).await.unwrap();
+    assert_eq!(pairs.len(), 2, "{pairs:?}");
+    // Exactly one of them carries the calendar-to-source direction. The
+    // bridge runs that one and leaves the other recorded and inert, which
+    // is the only arrangement that does not have them copying each other's
+    // events back every pass.
+    let inboxes: Vec<i64> = pairs
+        .iter()
+        .filter(|p| p.receives_new)
+        .map(|p| p.id)
+        .collect();
+    assert_eq!(inboxes.len(), 1, "{pairs:?}");
+    assert_ne!(inboxes[0], second, "the newcomer took over the inbox");
 }
 
 #[tokio::test]
@@ -978,7 +1041,7 @@ async fn releasing_one_destination_leaves_the_other_alone() {
         .unwrap()
         .unwrap();
 
-    db.release_pair(account, gpair).await.unwrap();
+    db.rollback_claim(account, gpair).await.unwrap();
 
     let left = db.pairs(account).await.unwrap();
     assert_eq!(left.len(), 1, "got {left:?}");
@@ -1009,7 +1072,7 @@ async fn a_pair_cannot_be_released_from_another_account() {
         .unwrap()
         .unwrap();
 
-    db.release_pair(theirs, pair).await.unwrap();
+    db.rollback_claim(theirs, pair).await.unwrap();
     assert_eq!(
         db.pairs(mine).await.unwrap().len(),
         1,
@@ -1104,13 +1167,12 @@ async fn stopping_a_sync_keeps_the_calendar_for_another_database() {
     let left = db.resources(account, Kind::CaldavCalendar).await.unwrap();
     assert_eq!(left.len(), 1, "the calendar went with the pair: {left:?}");
     assert_eq!(left[0].external_id, uri);
-    // And the orphaned Notion database did not survive -- nothing syncs out
-    // of it, so a resource row for it is a row about nothing.
-    assert!(db
-        .resources(account, Kind::NotionDatabase)
-        .await
-        .unwrap()
-        .is_empty());
+    // And the Notion database survived. It used to be deleted here, which
+    // is what made the two inseparable: there was no state in which
+    // somebody owned a database and a calendar and had not yet connected
+    // them, so the page could never offer to.
+    let dbs = db.resources(account, Kind::NotionDatabase).await.unwrap();
+    assert_eq!(dbs.len(), 1, "removing a sync took the database: {dbs:?}");
 
     // A different database, same calendar. This is the flow the page now
     // offers on a row that says "Nothing syncs here yet".
@@ -1165,7 +1227,7 @@ async fn removing_a_calendar_frees_its_path() {
         .unwrap()
         .unwrap();
 
-    db.release_pair(account, pair).await.unwrap();
+    db.rollback_claim(account, pair).await.unwrap();
     assert!(db
         .resources(account, Kind::CaldavCalendar)
         .await

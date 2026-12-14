@@ -641,7 +641,7 @@ async fn link_duplicated(
         Decision::Release(message) => {
             // Released, or the row survives pointing at a collection that
             // does not exist and the unique index refuses every retry.
-            let _ = server.db.release_pair(account_id, pair_id).await;
+            let _ = server.db.rollback_claim(account_id, pair_id).await;
             Err(message)
         }
     }

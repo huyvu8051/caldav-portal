@@ -323,59 +323,90 @@ CREATE INDEX IF NOT EXISTS resource_account_idx ON resource (account_id);
 CREATE UNIQUE INDEX IF NOT EXISTS resource_caldav_path_is_global
     ON resource (external_id) WHERE kind = 'caldav_calendar';
 
--- One Notion database syncing into one calendar.
+-- One source syncing into one calendar. Many to many.
 --
 -- This is the unit the bridge iterates. `account_id` is denormalised onto it
 -- so the bridge's query and the portal's authorisation check do not have to
 -- reach through two resources to find an owner.
+--
+-- Neither side is unique. A CalDAV calendar can be filled by several
+-- sources, and one source can feed several calendars. That is the point of
+-- keeping resources and syncs apart: a calendar exists whether or not
+-- anything fills it, a Notion database exists whether or not it goes
+-- anywhere, and connecting them is a third thing with its own row and its
+-- own delete.
+--
+-- Read the note on `sync_pair_inbox` before assuming many-to-many is free.
+-- On the calendar side it costs a rule, because two sources writing one
+-- collection is only harmless in the direction that pushes.
 CREATE TABLE IF NOT EXISTS sync_pair (
     id          bigserial PRIMARY KEY,
     account_id  bigint NOT NULL REFERENCES account(id) ON DELETE CASCADE,
 
     source_id   bigint NOT NULL,
-    -- Denormalised from `resource.kind` purely so the foreign key below can
-    -- be composite. Nothing reads it; the CHECK and the FK together are what
-    -- it is for.
-    source_kind text NOT NULL DEFAULT 'notion_database'
-                CHECK (source_kind = 'notion_database'),
+    source_kind text NOT NULL
+                CHECK (source_kind IN ('notion_database', 'google_calendar')),
 
     target_id   bigint NOT NULL,
     target_kind text NOT NULL
                 CHECK (target_kind IN ('caldav_calendar', 'google_calendar')),
 
+    -- Whether events *authored in the calendar* flow back along this sync.
+    --
+    -- The rule many-to-many needs. When one calendar is filled by three
+    -- sources and somebody creates an event in it by hand, "which source
+    -- does it belong to" has no answer the data can give -- and the bridge's
+    -- calendar-to-source pass, run once per sync, would answer it three
+    -- times and make three copies.
+    --
+    -- So exactly one sync per calendar carries that direction and the others
+    -- are push-only. Enforced by `sync_pair_inbox` below rather than left to
+    -- the application, because it is precisely the invariant that is cheap
+    -- to break and expensive to notice.
+    receives_new boolean NOT NULL DEFAULT true,
+
     created_at  timestamptz NOT NULL DEFAULT now(),
 
-    -- The composite foreign keys. `(source_id, 'notion_database')` can only
-    -- resolve against a resource whose kind is `notion_database`, so "events
-    -- flow out of a Notion database and into a calendar" is a schema fact
-    -- rather than a convention the application remembers. This is what the
-    -- table-per-kind shape could not have.
+    -- The composite foreign keys. `(source_id, source_kind)` can only
+    -- resolve against a resource of that kind, so "events flow out of a
+    -- Notion database or a Google calendar, and into a calendar" is a schema
+    -- fact rather than a convention the application remembers. A design with
+    -- one table per kind could not have this: Postgres has no polymorphic
+    -- REFERENCES, so the ids would be unchecked and the rule would live in a
+    -- trigger.
     FOREIGN KEY (source_id, source_kind)
         REFERENCES resource (id, kind) ON DELETE CASCADE,
     FOREIGN KEY (target_id, target_kind)
         REFERENCES resource (id, kind) ON DELETE CASCADE,
 
-    -- A calendar receives from exactly one database. Two pairs onto one
-    -- calendar would have two Notion databases writing the same events over
-    -- each other. Replaces `caldav_calendar_uri UNIQUE` and the partial
-    -- unique index the Google destination had.
-    UNIQUE (target_id),
+    -- A resource syncing with itself is a loop with no base case.
+    CONSTRAINT sync_pair_not_itself CHECK (source_id <> target_id),
 
-    -- A database reaches at most one calendar *of each kind*. This is the
-    -- loosened rule: one Notion database can now sync into a CalDAV
-    -- collection and a Google calendar at once, which the old CHECK made
-    -- impossible.
-    --
-    -- It is also the replay guard, and that is the half worth not losing. A
-    -- replayed Notion callback -- a refresh, a double-tap -- generates a
-    -- fresh collection path every time, so without this the second callback
-    -- would make a second calendar for a database that already had one.
-    -- Three connects, one database, three calendars; it happened before.
-    UNIQUE (source_id, target_kind)
+    -- Google to Google is not a sync this product performs, and a row
+    -- saying otherwise would sit in the table looking connected while
+    -- nothing ever carried it.
+    CONSTRAINT sync_pair_has_a_carrier CHECK (
+        NOT (source_kind = 'google_calendar' AND target_kind = 'google_calendar')
+    ),
+
+    -- The same two things are connected once. Twice would be two cursors
+    -- over one stream.
+    UNIQUE (source_id, target_id)
 );
+
+-- At most one sync per calendar carries the calendar-to-source direction.
+--
+-- A partial unique index, so the invariant is the database's. The
+-- alternative is a column the application promises to keep true, and the
+-- failure it permits -- three sources each importing the other two's events
+-- on every pass -- is one that compounds silently between the moment it
+-- starts and the moment somebody opens their calendar.
+CREATE UNIQUE INDEX IF NOT EXISTS sync_pair_inbox
+    ON sync_pair (target_id) WHERE receives_new;
 
 CREATE INDEX IF NOT EXISTS sync_pair_account_idx ON sync_pair (account_id);
 CREATE INDEX IF NOT EXISTS sync_pair_source_idx  ON sync_pair (source_id);
+CREATE INDEX IF NOT EXISTS sync_pair_target_idx  ON sync_pair (target_id);
 
 -- ---------------------------------------------------------------------------
 -- What the bridge did

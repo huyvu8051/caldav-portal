@@ -85,6 +85,14 @@ pub struct Resource {
     /// a calendar id into "Personal". May be stale; a stale name is a
     /// smaller problem than a page that hangs on a third party.
     pub display_name: String,
+    /// The grant this resource is reached through, when it has one.
+    ///
+    /// Carried so a resource that nothing syncs can still be acted on: the
+    /// page offers to start a sync from a Notion database that has no
+    /// destination, and doing that needs the token without another query
+    /// per row.
+    pub notion_connection_id: Option<i64>,
+    pub google_connection_id: Option<i64>,
 }
 
 /// One Notion database syncing into one calendar.
@@ -105,6 +113,12 @@ pub struct SyncPair {
     pub notion_workspace_name: String,
     /// The Google account the target lives in. `None` for a CalDAV target.
     pub google_email: Option<String>,
+    /// Whether events authored in the calendar flow back along this sync.
+    ///
+    /// Exactly one sync per calendar has it. The page says so, because a
+    /// push-only sync looks identical to a two-way one until somebody
+    /// creates an event by hand and waits for it to appear.
+    pub receives_new: bool,
 }
 
 /// A destination as it is being claimed, before it exists as a row.
@@ -371,16 +385,15 @@ impl Db {
     /// none: a target resource with no pair would hold the CalDAV path
     /// against every retry, and the unique index on that path is global.
     ///
-    /// `None` means the pair already exists -- a replayed callback, a
+    /// `None` means these two are already connected -- a replayed callback, a
     /// refresh, a double-tap -- and the caller should stop rather than create
-    /// a calendar. That is `ON CONFLICT (source_id, target_kind)`, and the
+    /// a calendar. That is `ON CONFLICT (source_id, target_id)`, and the
     /// conflict target is named rather than bare on purpose. Bare
-    /// `ON CONFLICT DO NOTHING` swallows *every* unique violation, so when
-    /// two different databases were aimed at one calendar the insert was
-    /// absorbed, `None` came back, and the caller read it as "already
-    /// linked" and reported success. Three connects, one calendar, three
-    /// confirmations. Any conflict that is not a replay is an error here,
-    /// which the callback reports.
+    /// `ON CONFLICT DO NOTHING` swallows *every* unique violation, so a
+    /// collision that was not a replay was absorbed, `None` came back, and
+    /// the caller read it as "already linked" and reported success. Three
+    /// connects, one calendar, three confirmations. Any conflict that is not
+    /// a replay is an error here, which the callback reports.
     ///
     /// The resources are upserted rather than inserted, so reconnecting a
     /// database whose title changed in Notion updates the name instead of
@@ -428,10 +441,21 @@ impl Db {
         .await?
         .get("id");
 
+        // `receives_new` is computed, not passed. The first sync onto a
+        // calendar carries the calendar-to-source direction and every later
+        // one is push-only, which is the rule `sync_pair_inbox` enforces --
+        // passing `true` here and hoping would turn that index into an error
+        // somebody meets while connecting rather than a default that is
+        // already right.
         let pair = sqlx::query(
-            "INSERT INTO sync_pair (account_id, source_id, target_id, target_kind)
-             VALUES ($1, $2, $3, $4)
-             ON CONFLICT (source_id, target_kind) DO NOTHING
+            "INSERT INTO sync_pair
+               (account_id, source_id, source_kind, target_id, target_kind, receives_new)
+             SELECT $1, $2, 'notion_database', $3, $4,
+                    NOT EXISTS (
+                      SELECT 1 FROM sync_pair p
+                       WHERE p.target_id = $3 AND p.receives_new
+                    )
+             ON CONFLICT (source_id, target_id) DO NOTHING
              RETURNING id",
         )
         .bind(account_id)
@@ -458,25 +482,28 @@ impl Db {
         }
     }
 
-    /// Removes a pair and the calendar it owned.
+    /// Undoes a claim whose calendar was never created.
     ///
-    /// The target goes with it. Not for the retry -- a surviving resource
-    /// would be upserted into and the pair would insert cleanly, so retries
-    /// work either way -- but because a resource with no pair is a row
-    /// claiming a calendar that may not exist, and `resource_caldav_path_is_global`
-    /// then reserves that collection path against every account, forever.
+    /// Not a user action -- that is `unpair` and `delete_resource`. This is
+    /// the rollback for the one ordering the portal cannot avoid: the pair
+    /// is claimed before MKCALENDAR so the database decides a race, and a
+    /// MKCALENDAR that then fails has to put the claim back.
     ///
-    /// The Notion database survives if anything else still syncs out of it.
-    /// Unlinking means "stop syncing this", and a database feeding two
-    /// calendars must not lose the other one.
+    /// The target resource goes too, and that is the half worth not
+    /// forgetting: `resource_caldav_path_is_global` reserves a collection
+    /// path across every account, so a row left behind for a collection
+    /// that does not exist holds that path forever.
+    ///
+    /// The source survives. It is a real Notion database whether or not
+    /// this particular calendar got made.
     ///
     /// Scoped by account: an id alone would let anyone with a session delete
     /// somebody else's calendar.
-    pub async fn release_pair(&self, account_id: i64, id: i64) -> Result<()> {
+    pub async fn rollback_claim(&self, account_id: i64, id: i64) -> Result<()> {
         let mut tx = self.pool.begin().await?;
         let row = sqlx::query(
             "DELETE FROM sync_pair WHERE id = $1 AND account_id = $2
-             RETURNING source_id, target_id",
+             RETURNING target_id",
         )
         .bind(id)
         .bind(account_id)
@@ -486,56 +513,31 @@ impl Db {
             tx.rollback().await?;
             return Ok(());
         };
-        let source_id: i64 = row.get("source_id");
-        let target_id: i64 = row.get("target_id");
-
         sqlx::query("DELETE FROM resource WHERE id = $1")
-            .bind(target_id)
+            .bind(row.get::<i64, _>("target_id"))
             .execute(&mut *tx)
             .await?;
-        sqlx::query(
-            "DELETE FROM resource r
-              WHERE r.id = $1
-                AND NOT EXISTS (SELECT 1 FROM sync_pair p WHERE p.source_id = r.id)",
-        )
-        .bind(source_id)
-        .execute(&mut *tx)
-        .await?;
         tx.commit().await
     }
 
-    /// Stops a sync and leaves the calendar standing.
+    /// Removes one sync. Both resources stay.
     ///
-    /// The half of `release_pair` that is not destructive. Disconnecting a
-    /// CalDAV calendar used to mean deleting it and every event in it,
-    /// which is the right thing to offer and the wrong thing to be the only
-    /// option: the calendar is on a device by then, and "stop syncing" is
-    /// what somebody switching a database over actually wants.
+    /// This is the whole of it, and the restraint is the point. Removing a
+    /// sync used to take the Notion database with it whenever nothing else
+    /// came out of that database, which made the two inseparable: there was
+    /// no state in which somebody owned a database and a calendar and had
+    /// not yet decided to connect them, so the page could never offer to.
     ///
-    /// The Notion database still goes if nothing else syncs out of it.
+    /// A resource outliving its syncs is what makes them separate things.
+    /// Deleting one is `delete_resource`, which is a different button
+    /// saying a different sentence.
     pub async fn unpair(&self, account_id: i64, id: i64) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
-        let row = sqlx::query(
-            "DELETE FROM sync_pair WHERE id = $1 AND account_id = $2
-             RETURNING source_id",
-        )
-        .bind(id)
-        .bind(account_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-        let Some(row) = row else {
-            tx.rollback().await?;
-            return Ok(());
-        };
-        sqlx::query(
-            "DELETE FROM resource r
-              WHERE r.id = $1
-                AND NOT EXISTS (SELECT 1 FROM sync_pair p WHERE p.source_id = r.id)",
-        )
-        .bind(row.get::<i64, _>("source_id"))
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await
+        sqlx::query("DELETE FROM sync_pair WHERE id = $1 AND account_id = $2")
+            .bind(id)
+            .bind(account_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     /// Recent sync activity, newest first, with its own allowance per
@@ -608,7 +610,8 @@ impl Db {
                     t.id AS target_id, t.kind AS target_kind,
                     t.external_id AS target_external_id,
                     t.display_name AS target_name,
-                    gc.email AS google_email
+                    gc.email AS google_email, p.receives_new,
+                    t.google_connection_id AS target_google_connection_id
                FROM sync_pair p
                JOIN resource s ON s.id = p.source_id
                JOIN resource t ON t.id = p.target_id
@@ -634,16 +637,21 @@ impl Db {
                         kind: Kind::NotionDatabase,
                         external_id: r.get("source_external_id"),
                         display_name: r.get("source_name"),
+                        notion_connection_id: r.get("notion_connection_id"),
+                        google_connection_id: None,
                     },
                     target: Resource {
                         id: r.get("target_id"),
                         kind: target_kind,
                         external_id: r.get("target_external_id"),
                         display_name: r.get("target_name"),
+                        notion_connection_id: None,
+                        google_connection_id: r.get("target_google_connection_id"),
                     },
                     notion_connection_id: r.get("notion_connection_id"),
                     notion_workspace_name: r.get("workspace_name"),
                     google_email: r.get("google_email"),
+                    receives_new: r.get("receives_new"),
                 })
             })
             .collect())
@@ -658,7 +666,8 @@ impl Db {
     /// outlives a pair that was removed without it.
     pub async fn resources(&self, account_id: i64, kind: Kind) -> Result<Vec<Resource>> {
         let rows = sqlx::query(
-            "SELECT id, external_id, display_name
+            "SELECT id, external_id, display_name,
+                    notion_connection_id, google_connection_id
                FROM resource
               WHERE account_id = $1 AND kind = $2
               ORDER BY created_at, id",
@@ -674,8 +683,111 @@ impl Db {
                 kind,
                 external_id: r.get("external_id"),
                 display_name: r.get("display_name"),
+                notion_connection_id: r.get("notion_connection_id"),
+                google_connection_id: r.get("google_connection_id"),
             })
             .collect())
+    }
+
+    /// Records a resource, or refreshes the name of one already recorded.
+    ///
+    /// The upsert is what makes reconnecting the same thing an update rather
+    /// than a unique violation, and it is the only way a row gets into this
+    /// table -- `claim_pair` calls it twice, the standalone calendar flow
+    /// calls it once.
+    pub async fn put_resource(
+        &self,
+        account_id: i64,
+        kind: Kind,
+        external_id: &str,
+        display_name: &str,
+        connection_id: Option<i64>,
+    ) -> Result<i64> {
+        let (notion, google) = match kind {
+            Kind::NotionDatabase => (connection_id, None),
+            Kind::GoogleCalendar => (None, connection_id),
+            Kind::CaldavCalendar => (None, None),
+        };
+        let row = sqlx::query(
+            "INSERT INTO resource
+               (account_id, kind, external_id, display_name,
+                notion_connection_id, google_connection_id)
+             VALUES ($1, $2, $3, $4, $5, $6)
+             ON CONFLICT (account_id, kind, external_id)
+             DO UPDATE SET display_name = EXCLUDED.display_name
+             RETURNING id",
+        )
+        .bind(account_id)
+        .bind(kind.as_str())
+        .bind(external_id)
+        .bind(display_name)
+        .bind(notion)
+        .bind(google)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(row.get("id"))
+    }
+
+    /// Connects two resources that already exist.
+    ///
+    /// Both ids are checked against this account in the statement rather
+    /// than before it: a separate read would be a race, and the composite
+    /// foreign keys would then refuse the insert with a message about
+    /// constraints instead of about ownership.
+    ///
+    /// `receives_new` is computed the same way `claim_pair` computes it --
+    /// the first sync onto a calendar carries the calendar-to-source
+    /// direction, the rest are push-only.
+    pub async fn pair_resources(
+        &self,
+        account_id: i64,
+        source_id: i64,
+        target_id: i64,
+    ) -> Result<Option<i64>> {
+        let row = sqlx::query(
+            "INSERT INTO sync_pair
+               (account_id, source_id, source_kind, target_id, target_kind, receives_new)
+             SELECT $1, s.id, s.kind, t.id, t.kind,
+                    NOT EXISTS (
+                      SELECT 1 FROM sync_pair p
+                       WHERE p.target_id = t.id AND p.receives_new
+                    )
+               FROM resource s, resource t
+              WHERE s.id = $2 AND s.account_id = $1
+                AND t.id = $3 AND t.account_id = $1
+             ON CONFLICT (source_id, target_id) DO NOTHING
+             RETURNING id",
+        )
+        .bind(account_id)
+        .bind(source_id)
+        .bind(target_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|r| r.get("id")))
+    }
+
+    /// Removes one resource, and with it every sync it took part in.
+    ///
+    /// The cascade is the foreign key's, not this function's: `sync_pair`
+    /// references `resource (id, kind)` with `ON DELETE CASCADE`, so a
+    /// calendar cannot be deleted and leave a sync pointing at nothing.
+    ///
+    /// Deleting the row is all this does. A Notion database is not touched
+    /// in Notion and a Google calendar is not touched in Google -- the
+    /// portal did not create either, and forgetting a thing is not the same
+    /// as destroying it. The one resource that has something of ours behind
+    /// it is a caldav-rs collection, and removing that is the caller's job,
+    /// done before this.
+    ///
+    /// Scoped by account: an id alone would let anyone with a session delete
+    /// somebody else's.
+    pub async fn delete_resource(&self, account_id: i64, id: i64) -> Result<()> {
+        sqlx::query("DELETE FROM resource WHERE id = $1 AND account_id = $2")
+            .bind(id)
+            .bind(account_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     /// Writes back names the provider has just told us.
