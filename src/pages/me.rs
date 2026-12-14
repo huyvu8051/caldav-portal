@@ -61,6 +61,11 @@ pub struct CalendarRow {
     /// The Notion database feeding it. Empty when `pair_id` is `None`.
     pub source_name: String,
     pub source_notion_url: String,
+    /// Where "connect a database into this one" goes. Built on the server
+    /// for the same reason the Google picker's href is: a collection path
+    /// has to be percent-encoded, and the encoder lives in `notion_oauth`,
+    /// which is server-only. Empty when the row is already paired.
+    pub connect_href: String,
 }
 
 /// One Google calendar, as the picker needs it.
@@ -483,6 +488,7 @@ async fn portfolio(
             }
             Kind::GoogleCalendar => google.push(CalendarRow {
                 pair_id: Some(p.id),
+                connect_href: String::new(),
                 name: p.target.display_name,
                 uri: String::new(),
                 caldav: false,
@@ -498,6 +504,7 @@ async fn portfolio(
         .map(|c| match filled.remove(&c.external_id) {
             Some((pair_id, source_name, source_notion_url)) => CalendarRow {
                 pair_id: Some(pair_id),
+                connect_href: String::new(),
                 name: c.display_name,
                 uri: c.external_id,
                 caldav: true,
@@ -506,6 +513,10 @@ async fn portfolio(
             },
             None => CalendarRow {
                 pair_id: None,
+                connect_href: format!(
+                    "/notion/connect?caldav={}",
+                    crate::notion_oauth::urlencode(&c.external_id)
+                ),
                 name: c.display_name,
                 uri: c.external_id,
                 caldav: true,
@@ -706,11 +717,19 @@ pub async fn rotate_password() -> Result<Credentials, ServerFnError> {
 /// costs a retry and nothing else: `delete_calendar` treats 404 as success,
 /// so the second attempt gets past the step that already happened.
 ///
-/// The Notion database is untouched. Unlinking means "stop syncing this",
-/// not "delete my data", and a button that quietly did the second would be
-/// unforgivable.
+/// `delete_calendar` is what separates the two things the button used to
+/// do at once. False stops the sync and leaves the collection standing --
+/// on the server and on every device already subscribed to it -- so another
+/// database can be attached to it. True is the destructive one, and only
+/// our own collections can be destroyed: a Google calendar is never
+/// deleted, the portal did not create it and it is where the person keeps
+/// their actual appointments.
+///
+/// The Notion database is untouched either way. Unlinking means "stop
+/// syncing this", not "delete my data", and a button that quietly did the
+/// second would be unforgivable.
 #[server]
-pub async fn unlink(link_id: i64) -> Result<Credentials, ServerFnError> {
+pub async fn unlink(link_id: i64, delete_calendar: bool) -> Result<Credentials, ServerFnError> {
     let Some((server, account_id)) = session().await? else {
         return Err(ServerFnError::new("not signed in"));
     };
@@ -748,18 +767,32 @@ pub async fn unlink(link_id: i64) -> Result<Credentials, ServerFnError> {
     // Google calendar itself would be wrong twice over: the portal did not
     // create it, and it is where the person keeps their actual appointments.
     // Unlinking stops the sync and leaves their calendar as it stands.
-    if pair.target.kind == crate::db::Kind::CaldavCalendar {
+    // Only ours, and only when asked. A Google calendar is never deleted:
+    // the portal did not create it, and it is where the person keeps their
+    // actual appointments. Our own collection goes only if they picked
+    // "Remove calendar" -- "Stop syncing" leaves it on the server and on
+    // every device already subscribed to it, ready for another database.
+    let destroy = delete_calendar && pair.target.kind == crate::db::Kind::CaldavCalendar;
+    if destroy {
         crate::caldav_client::CaldavClient::new(&server.caldav_public_url)
             .delete_calendar(&username, &password, &pair.target.external_id)
             .await
             .map_err(|e| ServerFnError::new(format!("could not remove the calendar: {e}")))?;
     }
 
-    server
-        .db
-        .release_pair(account_id, link_id)
-        .await
-        .map_err(|e| ServerFnError::new(e.to_string()))?;
+    if destroy {
+        server
+            .db
+            .release_pair(account_id, link_id)
+            .await
+            .map_err(|e| ServerFnError::new(e.to_string()))?;
+    } else {
+        server
+            .db
+            .unpair(account_id, link_id)
+            .await
+            .map_err(|e| ServerFnError::new(e.to_string()))?;
+    }
 
     let level = crate::billing::access_for(&server, &account)
         .await
@@ -889,9 +922,13 @@ pub fn Me() -> impl IntoView {
     let credentials = Resource::new(|| (), |_| my_credentials());
     let rotate = Action::new(|(): &()| async { rotate_password().await });
     let rotated = rotate.value();
-    let disconnect = Action::new(|id: &i64| {
-        let id = *id;
-        async move { unlink(id).await }
+    // `(pair, delete the calendar)`. The second half is the difference
+    // between stopping a sync and destroying a calendar, and it is a
+    // decision the row makes per provider -- so it travels with the id
+    // rather than being a second action that would have to be kept in step.
+    let disconnect = Action::new(|(id, destroy): &(i64, bool)| {
+        let (id, destroy) = (*id, *destroy);
+        async move { unlink(id, destroy).await }
     });
     let disconnected = disconnect.value();
 
@@ -979,7 +1016,7 @@ fn ErrorBox(message: String) -> impl IntoView {
 fn CredentialCard(
     #[prop(into)] credentials: Signal<Credentials>,
     rotate: Action<(), Result<Credentials, ServerFnError>>,
-    disconnect: Action<i64, Result<Credentials, ServerFnError>>,
+    disconnect: Action<(i64, bool), Result<Credentials, ServerFnError>>,
 ) -> impl IntoView {
     view! {
         <Title text="Your account"/>
@@ -1339,7 +1376,7 @@ fn CalendarSection(
     /// is not something anyone can paste into a calendar client.
     #[prop(into)]
     base: Signal<String>,
-    disconnect: Action<i64, Result<Credentials, ServerFnError>>,
+    disconnect: Action<(i64, bool), Result<Credentials, ServerFnError>>,
 ) -> impl IntoView {
     view! {
         <section class="mb-8" data-testid=testid>
@@ -1371,6 +1408,7 @@ fn CalendarSection(
                             let source_url = r.source_notion_url.clone();
                             let caldav = r.caldav;
                             let pair = r.pair_id;
+                            let connect_href = r.connect_href.clone();
                             // Per row, not per list: confirming one calendar
                             // must not arm the button on every other one.
                             let confirming = RwSignal::new(false);
@@ -1401,10 +1439,30 @@ fn CalendarSection(
                                             let any = pair.is_some();
                                             move || any
                                         }
-                                        fallback=|| view! {
-                                            <p class="px-4 pt-1 text-caption text-ink-48">
-                                                "Nothing syncs here yet."
-                                            </p>
+                                        fallback={
+                                            let connect = connect_href.clone();
+                                            move || view! {
+                                                <p class="px-4 pt-1 text-caption text-ink-48">
+                                                    "Nothing syncs here yet."
+                                                </p>
+                                                // The other direction, and
+                                                // the one the page was
+                                                // missing: this calendar
+                                                // exists, give it a database.
+                                                // Same Notion round trip as
+                                                // "Add a calendar" -- it just
+                                                // arrives with a destination
+                                                // already decided, so nothing
+                                                // new is created.
+                                                <ServerLink
+                                                    href=connect.clone()
+                                                    label="Connect a Notion database"
+                                                    testid="connect-notion-here"
+                                                    class="px-4 pb-3 pt-1 inline-flex
+                                                           items-center gap-1 text-caption
+                                                           text-action no-underline h-11"
+                                                />
+                                            }
                                         }
                                     >
                                         <p class="px-4 pt-1 text-caption text-ink-48">
@@ -1446,9 +1504,12 @@ fn CalendarSection(
                                                     // reader cannot answer.
                                                     <p class="text-caption text-ink mb-2">
                                                         {if caldav {
-                                                            "Remove this calendar and the \
-                                                             events in it? The Notion \
-                                                             database is not touched."
+                                                            "Stop syncing this calendar, or \
+                                                             remove it entirely? Removing \
+                                                             deletes the events in it and \
+                                                             cannot be undone. The Notion \
+                                                             database is not touched either \
+                                                             way."
                                                         } else {
                                                             "Stop syncing into this calendar? \
                                                              Nothing in Google is deleted, and \
@@ -1456,7 +1517,17 @@ fn CalendarSection(
                                                              touched."
                                                         }}
                                                     </p>
-                                                    <div class="flex gap-2">
+                                                    <div class="flex flex-wrap gap-2">
+                                                        // Stop syncing, first
+                                                        // and for both
+                                                        // providers. It is the
+                                                        // reversible one, and
+                                                        // the one somebody
+                                                        // switching a database
+                                                        // over actually wants
+                                                        // -- the calendar is
+                                                        // already on their
+                                                        // phone.
                                                         <button
                                                             type="button"
                                                             data-testid="unlink-yes"
@@ -1465,7 +1536,7 @@ fn CalendarSection(
                                                             }
                                                             on:click=move |_| {
                                                                 if let Some(id) = pair {
-                                                                    disconnect.dispatch(id);
+                                                                    disconnect.dispatch((id, false));
                                                                 }
                                                             }
                                                             // No red. `lib.rs`
@@ -1490,14 +1561,61 @@ fn CalendarSection(
                                                         >
                                                             {move || {
                                                                 if disconnect.pending().get() {
-                                                                    "Removing…"
-                                                                } else if caldav {
-                                                                    "Remove calendar"
+                                                                    "Working…"
                                                                 } else {
                                                                     "Stop syncing"
                                                                 }
                                                             }}
                                                         </button>
+                                                        // Only for our own
+                                                        // collections. There
+                                                        // is nothing of ours
+                                                        // to delete on the
+                                                        // Google side.
+                                                        <Show when={
+                                                            let ours = caldav;
+                                                            move || ours
+                                                        }>
+                                                            <button
+                                                                type="button"
+                                                                data-testid="unlink-destroy"
+                                                                disabled=move || {
+                                                                    disconnect.pending().get()
+                                                                }
+                                                                on:click=move |_| {
+                                                                    if let Some(id) = pair {
+                                                                        disconnect
+                                                                            .dispatch((id, true));
+                                                                    }
+                                                                }
+                                                                // No red.
+                                                                // `lib.rs` sets
+                                                                // one accent and
+                                                                // says it is
+                                                                // non-negotiable,
+                                                                // so a
+                                                                // destructive
+                                                                // colour would be
+                                                                // a second one.
+                                                                // The weight is
+                                                                // carried by the
+                                                                // wording and by
+                                                                // making this the
+                                                                // step you have to
+                                                                // arrive at.
+                                                                class="h-11 px-4 inline-flex
+                                                                       items-center
+                                                                       justify-center
+                                                                       rounded-full border
+                                                                       border-hairline
+                                                                       bg-canvas text-caption
+                                                                       text-action
+                                                                       cursor-pointer
+                                                                       disabled:opacity-50"
+                                                            >
+                                                                "Remove calendar"
+                                                            </button>
+                                                        </Show>
                                                         <button
                                                             type="button"
                                                             data-testid="unlink-no"
@@ -1557,7 +1675,7 @@ fn CalendarSection(
 fn GoogleSection(
     #[prop(into)] account: Signal<Option<GoogleAccount>>,
     #[prop(into)] linked: Signal<Vec<CalendarRow>>,
-    disconnect: Action<i64, Result<Credentials, ServerFnError>>,
+    disconnect: Action<(i64, bool), Result<Credentials, ServerFnError>>,
 ) -> impl IntoView {
     // Loaded only for the calendars that are *not* linked yet. The linked
     // ones are already named in `linked`, out of the database -- which is

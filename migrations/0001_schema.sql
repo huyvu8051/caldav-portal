@@ -196,16 +196,32 @@ CREATE TABLE IF NOT EXISTS notion_flow (
     -- with a fresh database id and quietly add a second calendar. Fixing a
     -- connection would grow the list.
     intent     text NOT NULL DEFAULT 'add',
-    -- Which Google calendar this round trip was started for, if any.
+    -- The destination this round trip was started for, when it is one that
+    -- already exists.
     --
-    -- The picker runs *before* Notion, not after: Notion duplicates the
+    -- The choice runs *before* Notion, not after: Notion duplicates the
     -- calendar database during consent, so by the time the browser comes
-    -- back there is a database and nothing left to choose. The Google
-    -- calendar is the one choice that has to be made first, and this column
-    -- is how it survives the redirect to Notion and back.
+    -- back there is a database and nothing left to choose. Which calendar
+    -- to fill is the one decision that has to be made first, and these two
+    -- columns are how it survives the redirect to Notion and back.
     --
-    -- NULL means the CalDAV destination.
-    google_calendar_id text
+    -- Both NULL is the default flow: make a new collection on our own
+    -- CalDAV server and pair the duplicated database with it.
+    --
+    -- A kind and an external id rather than a column per provider. The
+    -- first version of this was `google_calendar_id`, which is the shape
+    -- `calendar_link` had and the same one that could not grow: attaching a
+    -- database to a CalDAV collection that already exists would have needed
+    -- a second nullable column and a rule about which one wins.
+    target_kind        text CHECK (
+        target_kind IS NULL
+        OR target_kind IN ('caldav_calendar', 'google_calendar')
+    ),
+    target_external_id text,
+    CONSTRAINT notion_flow_target_is_whole CHECK (
+        (target_kind IS NULL     AND target_external_id IS NULL)
+     OR (target_kind IS NOT NULL AND target_external_id IS NOT NULL)
+    )
 );
 
 CREATE TABLE IF NOT EXISTS google_flow (

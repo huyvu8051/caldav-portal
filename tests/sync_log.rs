@@ -17,7 +17,12 @@ async fn url() -> String {
 async fn db() -> (Db, PgPool) {
     let url = url().await;
     let db = Db::connect(&url).await.expect("Postgres must be running");
-    db.migrate().await.expect("migrate");
+    // Once per binary. `migrate()` takes a ShareLock on each table it
+    // indexes, and running that concurrently with another test's open write
+    // transaction is a lock cycle Postgres breaks by killing one side.
+    static ONCE: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+    ONCE.get_or_init(|| async { db.migrate().await.expect("migrate") })
+        .await;
     // The portal never writes `sync_event` -- notion-bridge does -- so the
     // fixtures go in on a pool of this test's own rather than through an
     // insert added to production code for a test's benefit.

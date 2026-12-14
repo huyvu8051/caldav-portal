@@ -22,8 +22,29 @@ async fn db() -> Db {
     let url = std::env::var("PORTAL_TEST_DATABASE_URL")
         .unwrap_or_else(|_| "postgres://postgres:bench@127.0.0.1:55432/caldav_portal_test".into());
     let db = Db::connect(&url).await.expect("Postgres must be running");
-    db.migrate().await.expect("migrate");
+    migrate_once(&db).await;
     db
+}
+
+/// Migrated once per test binary, not once per test.
+///
+/// Not tidiness: `migrate()` runs `CREATE INDEX IF NOT EXISTS`, which takes
+/// a ShareLock on the table, and tests run concurrently. A migration
+/// holding that lock on `resource` while another test's open transaction
+/// holds a row lock there and reaches for `sync_pair` is a lock cycle, and
+/// Postgres resolves it by killing one of them. It showed up as
+/// `deadlock detected` in whichever test lost, which reads as a bug in that
+/// test rather than in the harness.
+///
+/// Worth keeping in mind outside the tests too: `migrate()` runs at startup
+/// on every replica, so a replica starting while another serves traffic can
+/// deadlock against live writes the same way.
+async fn migrate_once(db: &Db) {
+    static ONCE: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+    ONCE.get_or_init(|| async {
+        db.migrate().await.expect("migrate");
+    })
+    .await;
 }
 
 /// Unique per test run so tests can share one database without a schema
@@ -1043,4 +1064,147 @@ async fn a_renamed_google_calendar_catches_up() {
     let pairs = db.pairs(account).await.unwrap();
     assert_eq!(pairs.len(), 1, "the refresh invented a row: {pairs:?}");
     assert_eq!(pairs[0].target.display_name, "Family");
+}
+
+/// Stopping a sync leaves the calendar, and the calendar can take another
+/// database.
+///
+/// The pair of behaviours that make the inverse direction possible at all.
+/// `release_pair` deletes the target, which is right for "remove this
+/// calendar" and wrong for "switch which database fills it" -- and with only
+/// the destructive option, a CalDAV calendar with nothing syncing into it was
+/// a state the product could never reach, so the page had nothing to offer
+/// on it.
+#[tokio::test]
+async fn stopping_a_sync_keeps_the_calendar_for_another_database() {
+    use caldav_portal::db::Kind;
+
+    let db = db().await;
+    let account = db.upsert_account(&sub(), "k@example.com").await.unwrap();
+    let conn = db
+        .put_notion_connection(account, "tok", &username(), "W", "b")
+        .await
+        .unwrap();
+    let uri = format!("/calendars/u1/{}/", username());
+    let first = db
+        .claim_pair(
+            account,
+            conn,
+            &format!("db-{}", sub()),
+            "Work",
+            into_caldav(&uri, "Work"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+    db.unpair(account, first).await.unwrap();
+
+    assert!(db.pairs(account).await.unwrap().is_empty());
+    let left = db.resources(account, Kind::CaldavCalendar).await.unwrap();
+    assert_eq!(left.len(), 1, "the calendar went with the pair: {left:?}");
+    assert_eq!(left[0].external_id, uri);
+    // And the orphaned Notion database did not survive -- nothing syncs out
+    // of it, so a resource row for it is a row about nothing.
+    assert!(db
+        .resources(account, Kind::NotionDatabase)
+        .await
+        .unwrap()
+        .is_empty());
+
+    // A different database, same calendar. This is the flow the page now
+    // offers on a row that says "Nothing syncs here yet".
+    let second = db
+        .claim_pair(
+            account,
+            conn,
+            &format!("db-{}", sub()),
+            "Other",
+            into_caldav(&uri, "Work"),
+        )
+        .await
+        .unwrap()
+        .expect("an existing calendar can take another database");
+    assert_ne!(first, second);
+
+    let pairs = db.pairs(account).await.unwrap();
+    assert_eq!(pairs.len(), 1);
+    assert_eq!(pairs[0].target.external_id, uri);
+    assert_eq!(
+        pairs[0].target.display_name, "Work",
+        "attaching a database renamed somebody's calendar under them"
+    );
+}
+
+/// Removing a calendar still removes it.
+///
+/// The destructive path has to stay destructive. If `unpair` were wired to
+/// the "Remove calendar" button by mistake, the collection would survive
+/// every delete and the global index would then refuse to ever reuse the
+/// path -- a failure with no visible symptom until somebody tried.
+#[tokio::test]
+async fn removing_a_calendar_frees_its_path() {
+    use caldav_portal::db::Kind;
+
+    let db = db().await;
+    let account = db.upsert_account(&sub(), "d@example.com").await.unwrap();
+    let conn = db
+        .put_notion_connection(account, "tok", &username(), "W", "b")
+        .await
+        .unwrap();
+    let uri = format!("/calendars/u1/{}/", username());
+    let pair = db
+        .claim_pair(
+            account,
+            conn,
+            &format!("db-{}", sub()),
+            "Work",
+            into_caldav(&uri, "Work"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+    db.release_pair(account, pair).await.unwrap();
+    assert!(db
+        .resources(account, Kind::CaldavCalendar)
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+/// The destination survives the redirect to Notion, whichever provider it is.
+///
+/// It used to be a single `google_calendar_id` column, which is the shape
+/// `calendar_link` had: a column per provider, and no room for "a collection
+/// that already exists" without a second one and a rule about which wins.
+#[tokio::test]
+async fn a_chosen_destination_comes_back_from_the_round_trip() {
+    use caldav_portal::db::Kind;
+
+    let db = db().await;
+    let id = db.upsert_account(&sub(), "t@example.com").await.unwrap();
+
+    for (kind, external) in [
+        (Kind::GoogleCalendar, "cal@group.calendar.google.com"),
+        (Kind::CaldavCalendar, "/calendars/u1/existing/"),
+    ] {
+        let state = caldav_portal::oidc::random_token();
+        db.start_notion_flow(&state, id, "add", Some((kind, external)))
+            .await
+            .unwrap();
+        assert_eq!(
+            db.finish_notion_flow(&state).await.unwrap(),
+            Some((id, "add".to_string(), Some((kind, external.to_string())))),
+        );
+    }
+
+    // And no destination at all is still the default flow, which is what
+    // makes a new collection.
+    let state = caldav_portal::oidc::random_token();
+    db.start_notion_flow(&state, id, "add", None).await.unwrap();
+    assert_eq!(
+        db.finish_notion_flow(&state).await.unwrap(),
+        Some((id, "add".to_string(), None)),
+    );
 }

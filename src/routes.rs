@@ -168,9 +168,14 @@ async fn account_of(server: &ServerState, jar: &CookieJar) -> Option<i64> {
 #[derive(Deserialize)]
 pub struct ConnectQuery {
     /// Set when the destination is a Google calendar the person already
-    /// picked. Absent is the CalDAV destination, which is every link made
-    /// before Google existed here.
+    /// picked.
     google_calendar: Option<String>,
+    /// Set when the destination is a collection on our own server that
+    /// already exists -- a calendar whose database was disconnected, being
+    /// given a new one.
+    ///
+    /// Both absent is the default: make a new collection.
+    caldav: Option<String>,
     /// `reconnect` replaces a dead token and must not create a calendar.
     /// Anything else, including absent, means "add a calendar".
     #[serde(default)]
@@ -191,10 +196,18 @@ pub async fn notion_connect(
         Some("reconnect") => "reconnect",
         _ => "add",
     };
+    // Google wins if both arrive, which only a hand-typed URL can do. The
+    // alternative is refusing, and refusing a round trip because two query
+    // parameters disagreed is a worse page than picking one.
+    let target = match (q.google_calendar.as_deref(), q.caldav.as_deref()) {
+        (Some(id), _) => Some((crate::db::Kind::GoogleCalendar, id)),
+        (None, Some(uri)) => Some((crate::db::Kind::CaldavCalendar, uri)),
+        (None, None) => None,
+    };
     let state = crate::oidc::random_token();
     if let Err(e) = server
         .db
-        .start_notion_flow(&state, account_id, intent, q.google_calendar.as_deref())
+        .start_notion_flow(&state, account_id, intent, target)
         .await
     {
         tracing::error!(error = %e, "could not record the notion flow");
@@ -322,9 +335,7 @@ pub async fn notion_callback(
     // Consumed before the exchange, so a replayed callback cannot attach a
     // second grant. This is also what ties the grant to the account that
     // started the flow rather than to whoever happens to be holding a cookie.
-    let Ok(Some((account_id, intent, google_calendar))) =
-        server.db.finish_notion_flow(&state).await
-    else {
+    let Ok(Some((account_id, intent, target))) = server.db.finish_notion_flow(&state).await else {
         tracing::warn!("notion callback with an unknown or expired state");
         return Redirect::to("/me?notion=expired").into_response();
     };
@@ -371,15 +382,7 @@ pub async fn notion_callback(
         return Redirect::to("/me?notion=reconnected").into_response();
     }
 
-    match link_duplicated(
-        &server,
-        account_id,
-        connection_id,
-        &grant,
-        google_calendar.as_deref(),
-    )
-    .await
-    {
+    match link_duplicated(&server, account_id, connection_id, &grant, target).await {
         Ok(true) => Redirect::to("/me?notion=connected").into_response(),
         // They pressed "select existing pages" rather than duplicating, so
         // no database came back. Nothing is broken; there is simply nothing
@@ -442,9 +445,9 @@ async fn link_duplicated(
     account_id: i64,
     connection_id: i64,
     grant: &crate::notion_oauth::Grant,
-    // The Google calendar chosen before the round trip began, if this link
-    // is for Google rather than for caldav-rs.
-    google_calendar: Option<&str>,
+    // The calendar chosen before the round trip began, if there was one.
+    // `None` means make a new collection on our own server.
+    target: Option<(crate::db::Kind, String)>,
 ) -> Result<bool, String> {
     let Some(database_id) = grant.duplicated_template_id.as_deref() else {
         return Ok(false);
@@ -495,6 +498,10 @@ async fn link_duplicated(
     // CalDAV credential this function read is not used. The claim still goes
     // through the same conflict target, so a replayed callback finds the
     // pair rather than making a second one.
+    let google_calendar = match &target {
+        Some((crate::db::Kind::GoogleCalendar, id)) => Some(id.as_str()),
+        _ => None,
+    };
     if let Some(calendar_id) = google_calendar {
         let Some((google_connection_id, refresh_token)) = server
             .db
@@ -536,6 +543,45 @@ async fn link_duplicated(
                     connection_id: google_connection_id,
                     calendar_id: calendar_id.to_string(),
                     name,
+                },
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        return Ok(true);
+    }
+
+    // A collection that already exists, being given a database. Nothing is
+    // created: the calendar is on somebody's phone by now, and MKCALENDAR on
+    // a collection that is already there is at best a no-op and at worst
+    // depends on how the server reads it.
+    //
+    // Scoped by reading it back as this account's resource. The global
+    // unique index on a collection path would refuse a hijack anyway, but it
+    // would refuse it as a constraint violation -- "that is not your
+    // calendar" is the answer worth giving.
+    if let Some((crate::db::Kind::CaldavCalendar, collection)) = &target {
+        let existing = server
+            .db
+            .resources(account_id, crate::db::Kind::CaldavCalendar)
+            .await
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find(|r| &r.external_id == collection)
+            .ok_or("that calendar is not one of yours")?;
+        server
+            .db
+            .claim_pair(
+                account_id,
+                connection_id,
+                database_id,
+                &db.title,
+                crate::db::NewTarget::Caldav {
+                    collection: existing.external_id,
+                    // Its own name is kept. Renaming somebody's calendar out
+                    // from under the devices subscribed to it, because they
+                    // attached a database that happened to be called
+                    // something else, is not part of what they asked for.
+                    name: existing.display_name,
                 },
             )
             .await

@@ -504,6 +504,40 @@ impl Db {
         tx.commit().await
     }
 
+    /// Stops a sync and leaves the calendar standing.
+    ///
+    /// The half of `release_pair` that is not destructive. Disconnecting a
+    /// CalDAV calendar used to mean deleting it and every event in it,
+    /// which is the right thing to offer and the wrong thing to be the only
+    /// option: the calendar is on a device by then, and "stop syncing" is
+    /// what somebody switching a database over actually wants.
+    ///
+    /// The Notion database still goes if nothing else syncs out of it.
+    pub async fn unpair(&self, account_id: i64, id: i64) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        let row = sqlx::query(
+            "DELETE FROM sync_pair WHERE id = $1 AND account_id = $2
+             RETURNING source_id",
+        )
+        .bind(id)
+        .bind(account_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(row) = row else {
+            tx.rollback().await?;
+            return Ok(());
+        };
+        sqlx::query(
+            "DELETE FROM resource r
+              WHERE r.id = $1
+                AND NOT EXISTS (SELECT 1 FROM sync_pair p WHERE p.source_id = r.id)",
+        )
+        .bind(row.get::<i64, _>("source_id"))
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await
+    }
+
     /// Recent sync activity, newest first, with its own allowance per
     /// calendar.
     ///
@@ -765,21 +799,29 @@ impl Db {
 
     // ---- Notion connections ----
 
+    /// Starts a Notion round trip, remembering the destination if one was
+    /// chosen first.
+    ///
+    /// `target` is `None` for the default flow -- make a new collection on
+    /// our own server -- and `Some` when the person picked a calendar that
+    /// already exists, on either provider.
     pub async fn start_notion_flow(
         &self,
         state: &str,
         account_id: i64,
         intent: &str,
-        google_calendar_id: Option<&str>,
+        target: Option<(Kind, &str)>,
     ) -> Result<()> {
         sqlx::query(
-            "INSERT INTO notion_flow (state, account_id, intent, google_calendar_id)
-             VALUES ($1, $2, $3, $4)",
+            "INSERT INTO notion_flow
+               (state, account_id, intent, target_kind, target_external_id)
+             VALUES ($1, $2, $3, $4, $5)",
         )
         .bind(state)
         .bind(account_id)
         .bind(intent)
-        .bind(google_calendar_id)
+        .bind(target.map(|(k, _)| k.as_str()))
+        .bind(target.map(|(_, id)| id))
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -790,21 +832,22 @@ impl Db {
     pub async fn finish_notion_flow(
         &self,
         state: &str,
-    ) -> Result<Option<(i64, String, Option<String>)>> {
+    ) -> Result<Option<(i64, String, Option<(Kind, String)>)>> {
         let row = sqlx::query(
             "DELETE FROM notion_flow
              WHERE state = $1 AND created_at > now() - interval '10 minutes'
-             RETURNING account_id, intent, google_calendar_id",
+             RETURNING account_id, intent, target_kind, target_external_id",
         )
         .bind(state)
         .fetch_optional(&self.pool)
         .await?;
         Ok(row.map(|r| {
-            (
-                r.get("account_id"),
-                r.get("intent"),
-                r.get("google_calendar_id"),
-            )
+            // `notion_flow_target_is_whole` keeps the pair together, so the
+            // zip cannot drop half of a real choice.
+            let kind: Option<String> = r.get("target_kind");
+            let external: Option<String> = r.get("target_external_id");
+            let target = kind.as_deref().and_then(Kind::parse).zip(external);
+            (r.get("account_id"), r.get("intent"), target)
         }))
     }
 
