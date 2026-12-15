@@ -1412,3 +1412,115 @@ async fn a_filled_calendar_refuses_a_fresh_notion_round_trip() {
         .await
         .unwrap());
 }
+
+/// The portal's record of a Google account matches what Google reports --
+/// except where dropping a row would take a sync with it.
+///
+/// This replaced the "add this calendar" step. Listing a calendar is no
+/// longer a decision somebody makes, so the mirror has to be right on its
+/// own: it inserts what is new, renames what changed, and prunes what is
+/// gone. The prune is the part that can lose data, which is why it stops at
+/// anything a sync points at.
+#[tokio::test]
+async fn mirroring_google_adds_renames_and_prunes_but_never_cuts_a_sync() {
+    use caldav_portal::db::{Kind, NewTarget};
+
+    let db = db().await;
+    let account = db.upsert_account(&sub(), "m@example.com").await.unwrap();
+    let notion = db
+        .put_notion_connection(account, "tok", &username(), "W", "b")
+        .await
+        .unwrap();
+    let google = db
+        .put_google_connection(account, &sub(), "m@example.com", "1//r")
+        .await
+        .unwrap();
+    let keep = format!("keep-{}@group.calendar.google.com", username());
+    let drop = format!("drop-{}@group.calendar.google.com", username());
+
+    db.mirror_google_calendars(
+        account,
+        google,
+        &[(keep.clone(), "Keep".into()), (drop.clone(), "Drop".into())],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        db.resources(account, Kind::GoogleCalendar)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // Something syncs into the one that is about to disappear from Google.
+    db.claim_pair(
+        account,
+        notion,
+        &format!("db-{}", sub()),
+        "Work",
+        NewTarget::Google {
+            connection_id: google,
+            calendar_id: drop.clone(),
+            name: "Drop".into(),
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    // Google now reports only `keep`, renamed, plus one it has not seen.
+    let fresh = format!("new-{}@group.calendar.google.com", username());
+    db.mirror_google_calendars(
+        account,
+        google,
+        &[
+            (keep.clone(), "Renamed".into()),
+            (fresh.clone(), "Fresh".into()),
+        ],
+    )
+    .await
+    .unwrap();
+
+    let held = db.resources(account, Kind::GoogleCalendar).await.unwrap();
+    let by_id = |id: &str| held.iter().find(|r| r.external_id == id).cloned();
+
+    assert_eq!(
+        by_id(&keep).expect("still there").display_name,
+        "Renamed",
+        "a rename in Google did not reach the portal"
+    );
+    assert!(by_id(&fresh).is_some(), "a new calendar was not picked up");
+    assert!(
+        by_id(&drop).is_some(),
+        "a calendar with a sync pointing at it was pruned, taking the sync with it"
+    );
+    assert_eq!(db.pairs(account).await.unwrap().len(), 1);
+}
+
+/// And one with nothing pointing at it does go.
+#[tokio::test]
+async fn a_google_calendar_that_vanished_and_synced_nothing_is_forgotten() {
+    use caldav_portal::db::Kind;
+
+    let db = db().await;
+    let account = db.upsert_account(&sub(), "v@example.com").await.unwrap();
+    let google = db
+        .put_google_connection(account, &sub(), "v@example.com", "1//r")
+        .await
+        .unwrap();
+    let gone = format!("gone-{}@group.calendar.google.com", username());
+
+    db.mirror_google_calendars(account, google, &[(gone, "Gone".into())])
+        .await
+        .unwrap();
+    db.mirror_google_calendars(account, google, &[])
+        .await
+        .unwrap();
+
+    assert!(db
+        .resources(account, Kind::GoogleCalendar)
+        .await
+        .unwrap()
+        .is_empty());
+}

@@ -843,6 +843,67 @@ impl Db {
         Ok(())
     }
 
+    /// Makes this account's record of one Google connection match what
+    /// Google reports.
+    ///
+    /// There is no "add this calendar" step any more, and this is why: a
+    /// calendar the account can write to is simply one of its calendars.
+    /// The step existed because `sync_pair` points at `resource.id`, so a
+    /// row had to exist before anything could be connected -- which is a
+    /// fact about the schema and was never a decision the person using it
+    /// should have been asked to make. "Added" and "Not added" were two
+    /// states of our storage wearing the costume of two states of their
+    /// calendar.
+    ///
+    /// Insert and update, then prune. A calendar deleted in Google, or one
+    /// this grant can no longer write to, is dropped -- but only when
+    /// nothing syncs into it. A row still carrying a sync stays, because
+    /// removing it would silently delete that sync, and somebody whose
+    /// calendar vanished from Google needs to be told rather than tidied up
+    /// after.
+    pub async fn mirror_google_calendars(
+        &self,
+        account_id: i64,
+        connection_id: i64,
+        seen: &[(String, String)],
+    ) -> Result<()> {
+        let ids: Vec<String> = seen.iter().map(|(id, _)| id.clone()).collect();
+        let names: Vec<String> = seen.iter().map(|(_, n)| n.clone()).collect();
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "INSERT INTO resource
+               (account_id, kind, external_id, display_name, google_connection_id)
+             SELECT $1, 'google_calendar', v.external_id, v.name, $2
+               FROM (SELECT unnest($3::text[]) AS external_id,
+                            unnest($4::text[]) AS name) v
+             ON CONFLICT (account_id, kind, external_id)
+             DO UPDATE SET display_name = EXCLUDED.display_name",
+        )
+        .bind(account_id)
+        .bind(connection_id)
+        .bind(&ids)
+        .bind(&names)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "DELETE FROM resource r
+              WHERE r.account_id = $1
+                AND r.kind = 'google_calendar'
+                AND r.google_connection_id = $2
+                AND NOT (r.external_id = ANY($3::text[]))
+                AND NOT EXISTS (
+                      SELECT 1 FROM sync_pair p
+                       WHERE p.source_id = r.id OR p.target_id = r.id
+                    )",
+        )
+        .bind(account_id)
+        .bind(connection_id)
+        .bind(&ids)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await
+    }
+
     /// Writes back names the provider has just told us.
     ///
     /// Called where the portal has a provider's list in hand anyway -- the

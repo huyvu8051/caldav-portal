@@ -313,7 +313,7 @@ pub async fn google_callback(
         }
     };
 
-    if let Err(e) = server
+    let connection_id = match server
         .db
         .put_google_connection(
             account_id,
@@ -323,8 +323,42 @@ pub async fn google_callback(
         )
         .await
     {
-        tracing::error!(error = %e, "could not record the google connection");
-        return Redirect::to("/me?google=db").into_response();
+        Ok(id) => id,
+        Err(e) => {
+            tracing::error!(error = %e, "could not record the google connection");
+            return Redirect::to("/me?google=db").into_response();
+        }
+    };
+
+    // The calendars, now, while we hold a fresh access token.
+    //
+    // /me refreshes this on every load, so this is not the only chance --
+    // but it is the one that matters. Without it the Syncs pickers are
+    // built from a `resource` table that has nothing of this account in it
+    // yet, so the first page after connecting offers calendars it cannot
+    // see and the person has to reload to find them.
+    //
+    // Not fatal. A connection that exists with its calendars a page-load
+    // behind is a smaller problem than a connect that reports failure after
+    // the grant was already stored.
+    match crate::google_api::calendars(&grant.access_token).await {
+        Ok(listed) => {
+            if let Err(e) = server
+                .db
+                .mirror_google_calendars(
+                    account_id,
+                    connection_id,
+                    &listed
+                        .into_iter()
+                        .map(|c| (c.id, c.summary))
+                        .collect::<Vec<_>>(),
+                )
+                .await
+            {
+                tracing::warn!(error = %e, "could not record the google calendars yet");
+            }
+        }
+        Err(e) => tracing::warn!(error = %e, "could not list the google calendars yet"),
     }
 
     tracing::info!(account = account_id, "google connected");
