@@ -2111,41 +2111,58 @@ fn GoogleSection(
                                 />
                             </Show>
 
-                            <Show when=move || !mine.get().is_empty()>
-                                <div class="rounded-lg bg-canvas border border-hairline
-                                            divide-y divide-divider-soft mb-2">
-                                    <For
-                                        each=move || mine.get()
-                                        key=|r| (r.id, r.name.clone())
-                                        let:r
-                                    >
-                                        {
-                                            let rid = r.id;
-                                            view! {
-                                                <div class="px-4 py-2" data-testid="google-row">
-                                                    <p class="text-body">{r.name.clone()}</p>
-                                                    <ConfirmButton
-                                                        label="Remove from portal"
-                                                        testid="forget-google"
-                                                        question="Stop managing this calendar \
-                                                                  here? Its syncs go. Nothing \
-                                                                  in Google is deleted."
-                                                        confirm="Remove from portal"
-                                                        pending=Signal::derive(move || {
-                                                            drop_resource.pending().get()
-                                                        })
-                                                        on_confirm=Callback::new(move |()| {
-                                                            drop_resource.dispatch(rid);
-                                                        })
-                                                    />
-                                                </div>
-                                            }
+                            // One card, every calendar of this account in
+                            // it, all the same shape: name on the left,
+                            // what you can do with it on the right. Held
+                            // and offered rows used to be a bordered list
+                            // and a row of pill buttons -- two shapes for
+                            // one kind of thing, in one section.
+                            //
+                            // Held rows render immediately and the offered
+                            // ones arrive inside the `Suspense`. Putting
+                            // the whole card behind it would read better
+                            // for a tenth of a second and then hide
+                            // calendars the database already knows about
+                            // whenever Google is slow -- including the
+                            // button that removes them.
+                            <div class="rounded-lg bg-canvas border border-hairline
+                                        divide-y divide-divider-soft mb-2">
+                                <For
+                                    each=move || mine.get()
+                                    key=|r| (r.id, r.name.clone())
+                                    let:r
+                                >
+                                    {
+                                        let rid = r.id;
+                                        view! {
+                                            <div
+                                                class="px-4 py-2 flex items-center
+                                                       justify-between gap-3"
+                                                data-testid="google-row"
+                                            >
+                                                <span class="text-body truncate">
+                                                    {r.name.clone()}
+                                                </span>
+                                                <ConfirmButton
+                                                    label="Remove"
+                                                    testid="forget-google"
+                                                    question="Stop managing this calendar \
+                                                              here? Its syncs go. Nothing \
+                                                              in Google is deleted."
+                                                    confirm="Remove from portal"
+                                                    pending=Signal::derive(move || {
+                                                        drop_resource.pending().get()
+                                                    })
+                                                    on_confirm=Callback::new(move |()| {
+                                                        drop_resource.dispatch(rid);
+                                                    })
+                                                />
+                                            </div>
                                         }
-                                    </For>
-                                </div>
-                            </Show>
-
-                            {offerings(free, id, take_calendar)}
+                                    }
+                                </For>
+                                {offerings(free, id, take_calendar)}
+                            </div>
 
                             <ConfirmButton
                                 label="Disconnect this account"
@@ -2217,59 +2234,49 @@ fn offerings(
                             // remaining one is read-only. Either way there
                             // is nothing to offer.
                             return view! {
-                                <p class="text-caption text-ink-48 mb-2">
+                                <p class="px-4 py-2 text-caption text-ink-48">
                                     "No other calendars you can write to."
                                 </p>
                             }.into_any();
                         }
-                        view! {
-                            <ul class="flex flex-col gap-2 mb-2">
-                                {mine.into_iter().map(|c| {
-                                    let (conn, id, name) = (c.connection_id, c.id, c.summary);
-                                    let label = name.clone();
-                                    let primary = c.primary;
-                                    view! {
-                                        <li>
-                                            <button
-                                                type="button"
-                                                data-testid="pick-google-calendar"
-                                                disabled=move || take_calendar.pending().get()
-                                                on:click=move |_| {
-                                                    take_calendar.dispatch(
-                                                        (conn, id.clone(), name.clone()),
-                                                    );
-                                                }
-                                                class="w-full h-11 px-4 inline-flex items-center
-                                                       justify-between gap-2 rounded-xl
-                                                       bg-canvas border border-hairline
-                                                       cursor-pointer hover:bg-pearl
-                                                       disabled:opacity-50"
-                                            >
-                                                <span class="text-body text-action truncate">
-                                                    {label}
-                                                </span>
-                                                <span class="inline-flex items-center gap-2
-                                                             shrink-0">
-                                                    // Google's own word for the calendar that
-                                                    // came with the account. Its id is the
-                                                    // address, so without the badge it is
-                                                    // indistinguishable from a secondary one
-                                                    // somebody happened to name after an email.
-                                                    <Show when=move || primary>
-                                                        <span class="text-caption text-ink-48">
-                                                            "primary"
-                                                        </span>
-                                                    </Show>
-                                                    <span class="text-caption text-action">
-                                                        "Add"
-                                                    </span>
-                                                </span>
-                                            </button>
-                                        </li>
-                                    }
-                                }).collect_view()}
-                            </ul>
-                        }.into_any()
+                        mine.into_iter().map(|c| {
+                            let (conn, id, name) = (c.connection_id, c.id, c.summary);
+                            let label = name.clone();
+                            let primary = c.primary;
+                            view! {
+                                <div
+                                    class="px-4 py-2 flex items-center justify-between gap-3"
+                                    data-testid="google-row"
+                                >
+                                    <span class="flex items-center gap-2 min-w-0">
+                                        <span class="text-body truncate">{label}</span>
+                                        // Google's own word for the calendar that came with
+                                        // the account. Its id is the address, so without the
+                                        // badge it is indistinguishable from a secondary one
+                                        // somebody happened to name after an email.
+                                        <Show when=move || primary>
+                                            <span class="text-caption text-ink-48 shrink-0">
+                                                "primary"
+                                            </span>
+                                        </Show>
+                                    </span>
+                                    <button
+                                        type="button"
+                                        data-testid="pick-google-calendar"
+                                        disabled=move || take_calendar.pending().get()
+                                        on:click=move |_| {
+                                            take_calendar
+                                                .dispatch((conn, id.clone(), name.clone()));
+                                        }
+                                        class="shrink-0 inline-flex items-center text-caption
+                                               text-action bg-transparent border-0
+                                               cursor-pointer h-11 p-0 disabled:opacity-50"
+                                    >
+                                        "Add"
+                                    </button>
+                                </div>
+                            }
+                        }).collect_view().into_any()
                     }
                 }
             })}
