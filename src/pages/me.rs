@@ -640,6 +640,17 @@ pub async fn my_google_calendars() -> Result<Vec<GoogleCalendar>, ServerFnError>
         .google_grants(account_id)
         .await
         .map_err(|e| ServerFnError::new(format!("could not read the google grants: {e}")))?;
+    // Which address each grant belongs to. The picker has to say so once
+    // there are two accounts: a row called "Work" in both is otherwise two
+    // identical rows, and picking the wrong one is only discovered later.
+    let addresses: std::collections::HashMap<i64, String> = server
+        .db
+        .google_connections(account_id)
+        .await
+        .map_err(|e| ServerFnError::new(format!("could not read the google accounts: {e}")))?
+        .into_iter()
+        .map(|c| (c.id, c.email))
+        .collect();
 
     let held: Vec<String> = server
         .db
@@ -700,7 +711,15 @@ pub async fn my_google_calendars() -> Result<Vec<GoogleCalendar>, ServerFnError>
             )
             .await;
 
-        free.extend(free_calendars(listed, &held, connection_id));
+        free.extend(free_calendars(
+            listed,
+            &held,
+            connection_id,
+            addresses
+                .get(&connection_id)
+                .map(String::as_str)
+                .unwrap_or(""),
+        ));
     }
     Ok(free)
 }
@@ -782,6 +801,7 @@ fn free_calendars(
     listed: Vec<crate::google_api::Calendar>,
     held: &[String],
     connection_id: i64,
+    email: &str,
 ) -> Vec<GoogleCalendar> {
     let held: std::collections::HashSet<&str> = held.iter().map(String::as_str).collect();
     listed
@@ -792,7 +812,7 @@ fn free_calendars(
             summary: c.summary,
             primary: c.primary,
             connection_id,
-            email: String::new(),
+            email: email.to_string(),
         })
         .collect()
 }
@@ -820,6 +840,7 @@ mod picker_tests {
             vec![cal("me@gmail.com"), cal("family@group.calendar.google.com")],
             &["me@gmail.com".to_string()],
             7,
+            "me@gmail.com",
         );
         let ids: Vec<&str> = free.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(ids, ["family@group.calendar.google.com"]);
@@ -827,7 +848,10 @@ mod picker_tests {
 
     #[test]
     fn holding_none_offers_everything() {
-        assert_eq!(free_calendars(vec![cal("a"), cal("b")], &[], 1).len(), 2);
+        assert_eq!(
+            free_calendars(vec![cal("a"), cal("b")], &[], 1, "x@y.z").len(),
+            2
+        );
     }
 
     #[test]
@@ -837,8 +861,12 @@ mod picker_tests {
         // first, and a token is then minted for an account that cannot see
         // it -- which surfaces as a revoked grant on a connection that is
         // perfectly fine.
-        let free = free_calendars(vec![cal("a"), cal("b")], &[], 42);
+        let free = free_calendars(vec![cal("a"), cal("b")], &[], 42, "two@gmail.com");
         assert!(free.iter().all(|c| c.connection_id == 42), "{free:?}");
+        // And the address, because two accounts can hold a calendar with
+        // the same name and the row is the only place that can tell them
+        // apart.
+        assert!(free.iter().all(|c| c.email == "two@gmail.com"), "{free:?}");
     }
 }
 
@@ -2194,9 +2222,23 @@ fn google_picker(
                             "Add another calendar:"
                         </p>
                         <ul class="flex flex-col gap-2">
-                            {cs.into_iter().map(|c| {
+                            {
+                            // Shown only when the list spans more than one
+                            // account. With one connected it is the same
+                            // address on every row and says nothing; with
+                            // two, a calendar called "Work" in both is
+                            // otherwise two identical rows, and picking the
+                            // wrong one is discovered a long way downstream.
+                            let many = cs
+                                .iter()
+                                .map(|c| c.connection_id)
+                                .collect::<std::collections::HashSet<_>>()
+                                .len()
+                                > 1;
+                            cs.into_iter().map(move |c| {
                                 let (conn, id, name) = (c.connection_id, c.id, c.summary);
                                 let label = name.clone();
+                                let whose = c.email.clone();
                                 let primary = c.primary;
                                 view! {
                                     <li>
@@ -2208,13 +2250,22 @@ fn google_picker(
                                                 take_calendar
                                                     .dispatch((conn, id.clone(), name.clone()));
                                             }
-                                            class="w-full h-11 px-4 inline-flex items-center
-                                                   justify-between gap-2 rounded-xl bg-canvas
-                                                   border border-hairline cursor-pointer
-                                                   hover:bg-pearl disabled:opacity-50"
+                                            class="w-full min-h-11 py-2 px-4 inline-flex
+                                                   items-center justify-between gap-2
+                                                   rounded-xl bg-canvas border border-hairline
+                                                   cursor-pointer hover:bg-pearl
+                                                   disabled:opacity-50"
                                         >
-                                            <span class="text-body text-action truncate">
-                                                {label}
+                                            <span class="flex flex-col items-start min-w-0">
+                                                <span class="text-body text-action truncate">
+                                                    {label}
+                                                </span>
+                                                <Show when=move || many>
+                                                    <span class="text-caption text-ink-48
+                                                                 truncate">
+                                                        {whose.clone()}
+                                                    </span>
+                                                </Show>
                                             </span>
                                             <span class="inline-flex items-center gap-2 shrink-0">
                                                 <Show when=move || primary>
@@ -2227,7 +2278,8 @@ fn google_picker(
                                         </button>
                                     </li>
                                 }
-                            }).collect_view()}
+                            }).collect_view()
+                            }
                         </ul>
                     }.into_any(),
                 }
