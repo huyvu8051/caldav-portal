@@ -57,29 +57,25 @@ pub struct Choice {
     pub label: String,
 }
 
-/// One Google calendar, as the picker needs it.
+/// One Google calendar the portal does not hold yet.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct GoogleCalendar {
-    /// The id, so a link row can find its own calendar's name. The page
-    /// already loads this list for the picker, so naming a link costs
-    /// nothing extra -- and a name read now cannot go stale the way a name
-    /// copied into the link at pick time would.
     pub id: String,
     pub summary: String,
     pub primary: bool,
-    /// Where picking this one goes, built on the server.
-    ///
-    /// The id is not sent separately and the client does not encode it. A
-    /// calendar id is an email address -- `@` and `.` at least -- and the
-    /// percent-encoder that handles it lives in `notion_oauth`, which is
-    /// server-only. Copying it here to use on both sides is exactly the
-    /// second copy that file warns drifts from the first.
-    pub connect_href: String,
+    /// Which connected Google account it came from. Carried so adding it
+    /// records the grant it is reached through, rather than guessing from
+    /// whichever grant happens to be first -- the guess is wrong the moment
+    /// a second account is connected.
+    pub connection_id: i64,
+    /// That account's address, to group the list by when there are several.
+    pub email: String,
 }
 
 /// A connected Google account, as the page needs it.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct GoogleAccount {
+    pub id: i64,
     /// Which account. Somebody with two Gmail addresses cannot decide
     /// anything without it.
     pub email: String,
@@ -107,7 +103,11 @@ pub struct Credentials {
     /// `None` rather than an empty string because never-connected and
     /// connected-then-revoked need different words on the page, and a flat
     /// pair of fields made that distinction a convention instead of a type.
-    pub google: Option<GoogleAccount>,
+    /// Every connected Google account, not the first one. The schema has
+    /// allowed several since `UNIQUE (account_id, google_sub)`; the code
+    /// collapsed them to one with `LIMIT 1`, so a second connect succeeded
+    /// and then showed nothing.
+    pub google: Vec<GoogleAccount>,
     /// The calendars on our own server. Ours to create and destroy, and the
     /// only side of the three where "delete" means data is gone.
     pub caldav: Vec<ResourceRow>,
@@ -472,13 +472,17 @@ async fn portfolio(
         .into_iter()
         .map(|c| (c.id, c.workspace_name))
         .collect();
-    let google_email = server
+    // Which account each Google calendar lives in. A map, not one address:
+    // a person can connect several, and labelling every calendar with the
+    // first one would be wrong for all but one of them.
+    let google_email: HashMap<i64, String> = server
         .db
-        .google_connection(account_id)
+        .google_connections(account_id)
         .await
-        .map_err(fail("the google connection"))?
-        .map(|(email, _)| email)
-        .unwrap_or_default();
+        .map_err(fail("the google connections"))?
+        .into_iter()
+        .map(|c| (c.id, c.email))
+        .collect();
 
     let mut touched: HashMap<i64, usize> = HashMap::new();
     for p in &pairs {
@@ -531,7 +535,10 @@ async fn portfolio(
             external_id: g.external_id.clone(),
             url: String::new(),
             open_url: String::new(),
-            detail: google_email.clone(),
+            detail: g
+                .google_connection_id
+                .and_then(|id| google_email.get(&id).cloned())
+                .unwrap_or_default(),
             syncs: touches(g.id),
         })
         .collect();
@@ -595,26 +602,31 @@ async fn portfolio(
 async fn google_state(
     server: &crate::state::ServerState,
     account_id: i64,
-) -> Result<Option<GoogleAccount>, ServerFnError> {
+) -> Result<Vec<GoogleAccount>, ServerFnError> {
     Ok(server
         .db
-        .google_connection(account_id)
+        .google_connections(account_id)
         .await
-        .map_err(|e| ServerFnError::new(format!("could not read the google connection: {e}")))?
-        .map(|(email, broken)| GoogleAccount { email, broken }))
+        .map_err(|e| ServerFnError::new(format!("could not read the google connections: {e}")))?
+        .into_iter()
+        .map(|c| GoogleAccount {
+            id: c.id,
+            email: c.email,
+            broken: c.broken,
+        })
+        .collect())
 }
 
-/// The Google calendars that are not syncing yet.
+/// The Google calendars the portal does not hold yet, across every connected
+/// account.
 ///
-/// Only the free ones. A calendar already linked is listed in the Google
-/// section from the database, with the database feeding it and a way to
-/// disconnect -- offering it again here would be the same calendar twice,
-/// and picking the second copy failed on a unique index with a message that
-/// read as a bug.
+/// Every account, not the first one. Reading one grant and stopping is what
+/// this did, and with a second account connected the picker simply never
+/// showed its calendars -- the account was listed, the connect had worked,
+/// and nothing of theirs was offered.
 ///
-/// Empty for an account with no Google connection, and for one whose grant
-/// has been refused -- in both cases the page offers connecting rather than
-/// choosing, so there is nothing a list would add.
+/// A dead grant among several is skipped rather than fatal: the others still
+/// have calendars to offer, and the page says which one needs repairing.
 #[server]
 pub async fn my_google_calendars() -> Result<Vec<GoogleCalendar>, ServerFnError> {
     let Some((server, account_id)) = session().await? else {
@@ -623,61 +635,12 @@ pub async fn my_google_calendars() -> Result<Vec<GoogleCalendar>, ServerFnError>
     let Some(google) = server.google.as_ref() else {
         return Ok(Vec::new());
     };
-    let Some((_, refresh_token)) = server
+    let grants = server
         .db
-        .google_grant(account_id)
+        .google_grants(account_id)
         .await
-        .map_err(|e| ServerFnError::new(format!("could not read the google grant: {e}")))?
-    else {
-        return Ok(Vec::new());
-    };
+        .map_err(|e| ServerFnError::new(format!("could not read the google grants: {e}")))?;
 
-    let token = match crate::google_api::access_token(
-        &refresh_token,
-        &google.client_id,
-        google.refresh_secret(),
-    )
-    .await
-    {
-        Ok(t) => t,
-        // A revoked grant is recorded where the page can show it, not only
-        // logged: this is the portal's own chance to discover it, and
-        // without this the bridge would be the only one to find out.
-        Err(e) if e == "invalid_grant" => {
-            let _ = server.db.mark_google_invalid(account_id).await;
-            return Ok(Vec::new());
-        }
-        Err(e) => return Err(ServerFnError::new(format!("google token: {e}"))),
-    };
-
-    let listed = crate::google_api::calendars(&token)
-        .await
-        .map_err(|e| ServerFnError::new(format!("google calendars: {e}")))?;
-
-    // Google's names are in hand, so the cached ones catch up here.
-    //
-    // This is the only place the portal learns that a calendar was renamed,
-    // and it costs no request of its own -- the list was fetched for the
-    // picker either way. Failing to write them back is not worth failing the
-    // page for: the rows keep the name they had.
-    let _ = server
-        .db
-        .refresh_resource_names(
-            account_id,
-            crate::db::Kind::GoogleCalendar,
-            &listed
-                .iter()
-                .map(|c| (c.id.clone(), c.summary.clone()))
-                .collect::<Vec<_>>(),
-        )
-        .await;
-
-    // Held, not synced. Filtering on `sync_pair` is what this did, and it
-    // offered back every calendar the portal already holds but is not
-    // currently syncing -- so the Google section listed a calendar and the
-    // picker beneath it offered the same one again, and taking the offer
-    // ran a fresh Notion consent and duplicated a second database onto a
-    // calendar that already had one.
     let held: Vec<String> = server
         .db
         .resources(account_id, crate::db::Kind::GoogleCalendar)
@@ -687,7 +650,126 @@ pub async fn my_google_calendars() -> Result<Vec<GoogleCalendar>, ServerFnError>
         .map(|r| r.external_id)
         .collect();
 
-    Ok(free_calendars(listed, &held))
+    let mut free = Vec::new();
+    for (connection_id, refresh_token) in grants {
+        let token = match crate::google_api::access_token(
+            &refresh_token,
+            &google.client_id,
+            google.refresh_secret(),
+        )
+        .await
+        {
+            Ok(t) => t,
+            // A revoked grant is recorded where the page can show it, not
+            // only logged: this is the portal's own chance to discover it,
+            // and without this the bridge would be the only one to find out.
+            //
+            // Marked against *this* connection. Marking by account was
+            // correct while there could only be one and became a bug the
+            // moment there could be two -- one refusal would have stopped
+            // every account this person had connected.
+            Err(e) if e == "invalid_grant" => {
+                let _ = server
+                    .db
+                    .mark_google_invalid(account_id, connection_id)
+                    .await;
+                continue;
+            }
+            Err(e) => return Err(ServerFnError::new(format!("google token: {e}"))),
+        };
+
+        let listed = crate::google_api::calendars(&token)
+            .await
+            .map_err(|e| ServerFnError::new(format!("google calendars: {e}")))?;
+
+        // Google's names are in hand, so the cached ones catch up here.
+        //
+        // This is the only place the portal learns that a calendar was
+        // renamed, and it costs no request of its own -- the list was
+        // fetched for the picker either way. Failing to write them back is
+        // not worth failing the page for: the rows keep the name they had.
+        let _ = server
+            .db
+            .refresh_resource_names(
+                account_id,
+                crate::db::Kind::GoogleCalendar,
+                &listed
+                    .iter()
+                    .map(|c| (c.id.clone(), c.summary.clone()))
+                    .collect::<Vec<_>>(),
+            )
+            .await;
+
+        free.extend(free_calendars(listed, &held, connection_id));
+    }
+    Ok(free)
+}
+
+/// Takes one Google calendar into the portal.
+///
+/// This is all it does. Clicking a calendar used to navigate to Notion's
+/// consent screen, because the only way to make a link once was: Notion
+/// duplicates a database, then that database is paired with the chosen
+/// calendar. The resource model removed that coupling and the picker kept
+/// the old href, so picking a calendar sent somebody to a different
+/// provider's permission screen with no explanation.
+///
+/// Now it records the calendar, with the grant it is reached through, and
+/// the Syncs list is where it gets connected to something. That also settles
+/// which account a calendar belongs to once there are two -- the connection
+/// is on the row rather than guessed from whichever grant came first.
+#[server]
+pub async fn add_google_calendar(
+    connection_id: i64,
+    calendar_id: String,
+    name: String,
+) -> Result<Credentials, ServerFnError> {
+    let Some((server, account_id)) = session().await? else {
+        return Err(ServerFnError::new("not signed in"));
+    };
+    // Scoped by account: a guessed connection id must not attach somebody
+    // else's grant to a calendar here.
+    if !server
+        .db
+        .google_connections(account_id)
+        .await
+        .map_err(|e| ServerFnError::new(e.to_string()))?
+        .iter()
+        .any(|c| c.id == connection_id)
+    {
+        return Err(ServerFnError::new("that Google account is not yours"));
+    }
+    server
+        .db
+        .put_resource(
+            account_id,
+            crate::db::Kind::GoogleCalendar,
+            &calendar_id,
+            &name,
+            Some(connection_id),
+        )
+        .await
+        .map_err(|e| ServerFnError::new(format!("could not add that calendar: {e}")))?;
+    fresh(&server, account_id).await
+}
+
+/// Forgets one Google account and everything reached through it.
+///
+/// Nothing in Google is touched. The grant stays live on Google's side
+/// until it is revoked at myaccount.google.com/permissions, which the
+/// privacy policy says and this button does not do -- it only stops the
+/// portal using it.
+#[server]
+pub async fn forget_google_account(connection_id: i64) -> Result<Credentials, ServerFnError> {
+    let Some((server, account_id)) = session().await? else {
+        return Err(ServerFnError::new("not signed in"));
+    };
+    server
+        .db
+        .delete_google_connection(account_id, connection_id)
+        .await
+        .map_err(|e| ServerFnError::new(e.to_string()))?;
+    fresh(&server, account_id).await
 }
 
 /// The calendars the portal does not already hold.
@@ -699,19 +781,18 @@ pub async fn my_google_calendars() -> Result<Vec<GoogleCalendar>, ServerFnError>
 fn free_calendars(
     listed: Vec<crate::google_api::Calendar>,
     held: &[String],
+    connection_id: i64,
 ) -> Vec<GoogleCalendar> {
     let held: std::collections::HashSet<&str> = held.iter().map(String::as_str).collect();
     listed
         .into_iter()
         .filter(|c| !held.contains(c.id.as_str()))
         .map(|c| GoogleCalendar {
-            id: c.id.clone(),
-            connect_href: format!(
-                "/notion/connect?google_calendar={}",
-                crate::notion_oauth::urlencode(&c.id),
-            ),
+            id: c.id,
             summary: c.summary,
             primary: c.primary,
+            connection_id,
+            email: String::new(),
         })
         .collect()
 }
@@ -733,11 +814,12 @@ mod picker_tests {
     #[test]
     fn a_calendar_the_portal_already_holds_is_not_offered_again() {
         // The bug this closes was visible on one screen: the Google section
-        // listed "Personal", and "Add another calendar from this account"
-        // offered "Personal" directly underneath it.
+        // listed "Personal", and the picker offered "Personal" directly
+        // underneath it.
         let free = free_calendars(
             vec![cal("me@gmail.com"), cal("family@group.calendar.google.com")],
             &["me@gmail.com".to_string()],
+            7,
         );
         let ids: Vec<&str> = free.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(ids, ["family@group.calendar.google.com"]);
@@ -745,18 +827,18 @@ mod picker_tests {
 
     #[test]
     fn holding_none_offers_everything() {
-        assert_eq!(free_calendars(vec![cal("a"), cal("b")], &[]).len(), 2);
+        assert_eq!(free_calendars(vec![cal("a"), cal("b")], &[], 1).len(), 2);
     }
 
     #[test]
-    fn the_calendar_id_is_encoded_into_the_href() {
-        // A calendar id is an email address at minimum -- `@` and `.` -- and
-        // the primary one *is* the account's address.
-        let free = free_calendars(vec![cal("me@gmail.com")], &[]);
-        assert_eq!(
-            free[0].connect_href,
-            "/notion/connect?google_calendar=me%40gmail.com"
-        );
+    fn every_offered_calendar_carries_the_account_it_came_from() {
+        // The field that makes two Google accounts work. Without it a
+        // calendar is recorded against whichever grant happened to be
+        // first, and a token is then minted for an account that cannot see
+        // it -- which surfaces as a revoked grant on a connection that is
+        // perfectly fine.
+        let free = free_calendars(vec![cal("a"), cal("b")], &[], 42);
+        assert!(free.iter().all(|c| c.connection_id == 42), "{free:?}");
     }
 }
 
@@ -1198,6 +1280,14 @@ pub fn Me() -> impl IntoView {
         let (s, t) = (*s, *t);
         async move { connect_sync(s, t).await }
     });
+    let forget_account = Action::new(|id: &i64| {
+        let id = *id;
+        async move { forget_google_account(id).await }
+    });
+    let take_calendar = Action::new(|(conn, id, name): &(i64, String, String)| {
+        let (conn, id, name) = (*conn, id.clone(), name.clone());
+        async move { add_google_calendar(conn, id, name).await }
+    });
 
     view! {
       <Column class="py-8">
@@ -1236,6 +1326,8 @@ pub fn Me() -> impl IntoView {
                             drop_resource.value(),
                             new_calendar.value(),
                             link_up.value(),
+                            forget_account.value(),
+                            take_calendar.value(),
                         ] {
                             Effect::new(move |_| {
                                 if let Some(Ok(fresh)) = value.get() {
@@ -1254,6 +1346,8 @@ pub fn Me() -> impl IntoView {
                                 drop_resource=drop_resource
                                 new_calendar=new_calendar
                                 link_up=link_up
+                                forget_account=forget_account
+                                take_calendar=take_calendar
                             />
                         }
                         .into_any()
@@ -1311,6 +1405,8 @@ fn CredentialCard(
     drop_resource: Action<i64, Result<Credentials, ServerFnError>>,
     new_calendar: Action<String, Result<Credentials, ServerFnError>>,
     link_up: Action<(i64, i64), Result<Credentials, ServerFnError>>,
+    forget_account: Action<i64, Result<Credentials, ServerFnError>>,
+    take_calendar: Action<(i64, String, String), Result<Credentials, ServerFnError>>,
 ) -> impl IntoView {
     view! {
         <Title text="Your account"/>
@@ -1492,6 +1588,8 @@ fn CredentialCard(
         <ActionError action=drop_resource what="It was not deleted"/>
         <ActionError action=new_calendar what="The calendar was not created"/>
         <ActionError action=link_up what="They were not connected"/>
+        <ActionError action=forget_account what="The account was not disconnected"/>
+        <ActionError action=take_calendar what="The calendar was not added"/>
 
         // Three lists and a mapping, which is what the account actually is.
         //
@@ -1512,9 +1610,11 @@ fn CredentialCard(
             broken=Signal::derive(move || credentials.get().notion_broken)
         />
         <GoogleSection
-            account=Signal::derive(move || credentials.get().google)
+            accounts=Signal::derive(move || credentials.get().google)
             rows=Signal::derive(move || credentials.get().google_calendars)
             drop_resource=drop_resource
+            forget_account=forget_account
+            take_calendar=take_calendar
         />
         <SyncTable
             rows=Signal::derive(move || credentials.get().syncs)
@@ -1913,109 +2013,161 @@ fn NotionSection(
     }
 }
 
-/// The Google calendars the portal holds, and the ones it could.
+/// The Google accounts, their calendars, and the ones not taken yet.
 ///
-/// Three states for the account and not two. "Never connected" offers the
-/// connect; "connected" names the account, because somebody with two Gmail
-/// addresses cannot act on the word alone; "refused" says so and offers the
-/// repair, because a grant that has stopped is the failure this product is
-/// arranged against and saying nothing is how it wins.
+/// One block per account, because there can be several. The code read the
+/// first grant and stopped, so connecting a second account succeeded, listed
+/// nothing of theirs, and offered no way to tell the two apart.
 ///
-/// Reconnecting is the repair for the refused case *and* the way to switch
-/// accounts, so it is one link rather than two.
+/// Three states per account and not two. "Connected" names the address,
+/// because somebody with two Gmail accounts cannot act on the word alone --
+/// which is doubly true once both are on the page. "Refused" says so and
+/// offers the repair, per account: with two connected, one can be dead while
+/// the other works, and a single banner would send somebody to fix a
+/// connection that is fine.
 #[component]
 fn GoogleSection(
-    #[prop(into)] account: Signal<Option<GoogleAccount>>,
+    #[prop(into)] accounts: Signal<Vec<GoogleAccount>>,
     #[prop(into)] rows: Signal<Vec<ResourceRow>>,
     drop_resource: Action<i64, Result<Credentials, ServerFnError>>,
+    forget_account: Action<i64, Result<Credentials, ServerFnError>>,
+    take_calendar: Action<(i64, String, String), Result<Credentials, ServerFnError>>,
 ) -> impl IntoView {
-    // Loaded only for the calendars the portal does not already hold. The
-    // held ones are named from the database, so no row here waits on Google.
+    // Loaded once for every account. The held calendars are named from the
+    // database, so no row here waits on Google.
     let free = Resource::new(|| (), |_| my_google_calendars());
     view! {
         <section class="mb-8" data-testid="section-google">
-            {move || match account.get() {
-                None => view! {
-                    <ServerLink
-                        href="/google/connect"
-                        label="Connect Google Calendar"
-                        testid="connect-google"
-                        button=true
-                        class="w-full h-11 inline-flex items-center justify-center rounded-full
-                               bg-canvas border border-hairline text-action text-body
-                               no-underline"
-                    />
-                }.into_any(),
-                Some(g) if g.broken => view! {
-                    <h3 class="text-caption font-semibold text-ink-48 mb-2">"Google"</h3>
-                    <p class="text-caption text-danger mb-2">
-                        "Google stopped accepting " {g.email.clone()}
-                        ". Anything syncing through it has stopped."
-                    </p>
-                    <ServerLink
-                        href="/google/connect"
-                        label="Reconnect Google"
-                        testid="reconnect-google"
-                        button=true
-                        class="w-full h-11 inline-flex items-center justify-center rounded-full
-                               bg-canvas border border-hairline text-action text-body
-                               no-underline"
-                    />
-                }.into_any(),
-                Some(g) => view! {
-                    <h3 class="text-caption font-semibold text-ink-48 mb-2">
-                        "Google · " {g.email.clone()}
-                    </h3>
-                    <Show when=move || !rows.get().is_empty()>
-                        <div class="rounded-lg bg-canvas border border-hairline
-                                    divide-y divide-divider-soft mb-3">
-                            <For
-                                each=move || rows.get()
-                                key=|r| (r.id, r.name.clone())
-                                let:r
-                            >
-                                {
-                                    let id = r.id;
-                                    view! {
-                                        <div class="px-4 py-3" data-testid="google-row">
-                                            <p class="text-body">{r.name.clone()}</p>
-                                            <p class="text-caption text-ink-48 break-all
-                                                      font-mono">
-                                                {r.external_id.clone()}
-                                            </p>
-                                            <ConfirmButton
-                                                label="Remove from portal"
-                                                testid="forget-google"
-                                                question="Stop managing this calendar here? \
-                                                          Its syncs go. Nothing in Google is \
-                                                          deleted."
-                                                confirm="Remove from portal"
-                                                pending=Signal::derive(move || {
-                                                    drop_resource.pending().get()
-                                                })
-                                                on_confirm=Callback::new(move |()| {
-                                                    drop_resource.dispatch(id);
-                                                })
-                                            />
-                                        </div>
-                                    }
-                                }
-                            </For>
+            <h3 class="text-caption font-semibold text-ink-48 mb-2">"Google"</h3>
+
+            <For each=move || accounts.get() key=|a| (a.id, a.broken) let:a>
+                {
+                    let id = a.id;
+                    let email = a.email.clone();
+                    let broken = a.broken;
+                    // This account's calendars, from the database. Matched on
+                    // the address the portfolio put on the row.
+                    let mine = {
+                        let email = email.clone();
+                        Signal::derive(move || {
+                            rows.get()
+                                .into_iter()
+                                .filter(|r| r.detail == email)
+                                .collect::<Vec<_>>()
+                        })
+                    };
+                    view! {
+                        <div class="mb-4" data-testid="google-account">
+                            <p class="text-caption text-ink-48 mb-1">{email.clone()}</p>
+                            <Show when=move || broken>
+                                <p class="text-caption text-danger mb-2">
+                                    "Google stopped accepting this account. Anything syncing "
+                                    "through it has stopped."
+                                </p>
+                                <ServerLink
+                                    href="/google/connect"
+                                    label="Reconnect this account"
+                                    testid="reconnect-google"
+                                    class="inline-flex items-center text-caption text-action
+                                           no-underline h-11"
+                                />
+                            </Show>
+                            <Show when=move || !mine.get().is_empty()>
+                                <div class="rounded-lg bg-canvas border border-hairline
+                                            divide-y divide-divider-soft">
+                                    <For
+                                        each=move || mine.get()
+                                        key=|r| (r.id, r.name.clone())
+                                        let:r
+                                    >
+                                        {
+                                            let rid = r.id;
+                                            view! {
+                                                <div class="px-4 py-3" data-testid="google-row">
+                                                    <p class="text-body">{r.name.clone()}</p>
+                                                    <p class="text-caption text-ink-48 break-all
+                                                              font-mono">
+                                                        {r.external_id.clone()}
+                                                    </p>
+                                                    <ConfirmButton
+                                                        label="Remove from portal"
+                                                        testid="forget-google"
+                                                        question="Stop managing this calendar \
+                                                                  here? Its syncs go. Nothing \
+                                                                  in Google is deleted."
+                                                        confirm="Remove from portal"
+                                                        pending=Signal::derive(move || {
+                                                            drop_resource.pending().get()
+                                                        })
+                                                        on_confirm=Callback::new(move |()| {
+                                                            drop_resource.dispatch(rid);
+                                                        })
+                                                    />
+                                                </div>
+                                            }
+                                        }
+                                    </For>
+                                </div>
+                            </Show>
+                            <ConfirmButton
+                                label="Disconnect this account"
+                                testid="forget-google-account"
+                                question="Stop using this Google account? Its calendars and \
+                                          their syncs go from the portal. Nothing in Google \
+                                          is deleted, and the grant stays live until you \
+                                          revoke it at myaccount.google.com/permissions."
+                                confirm="Disconnect"
+                                pending=Signal::derive(move || forget_account.pending().get())
+                                on_confirm=Callback::new(move |()| {
+                                    forget_account.dispatch(id);
+                                })
+                            />
                         </div>
-                    </Show>
-                    {google_picker(free)}
-                }.into_any(),
-            }}
+                    }
+                }
+            </For>
+
+            {google_picker(free, take_calendar)}
+
+            // Always offered, not only when nothing is connected. The button
+            // used to disappear the moment one account was connected, which
+            // is exactly when somebody wants to add their second.
+            <ServerLink
+                href="/google/connect"
+                // "another" only once there is a first. The same button
+                // either way -- Google's own screen is where the account is
+                // chosen, so a second connect is the same round trip.
+                // Worded to read the same whether this is the first account
+                // or the fourth. The button used to disappear once one was
+                // connected, which is exactly the moment somebody wants to
+                // add the next -- and `ServerLink` takes a plain label, so
+                // "another" would mean two links under a `Show` for a word.
+                label="Connect a Google account"
+                testid="connect-google"
+                button=true
+                class="w-full h-11 mt-3 inline-flex items-center justify-center rounded-full
+                       bg-canvas border border-hairline text-action text-body no-underline"
+            />
         </section>
     }
 }
 
 /// The Google calendars the portal does not hold yet, each a way to take one.
 ///
+/// Taking one records it and nothing else. These rows used to be links to
+/// Notion's consent screen, because the only way to make a link once was to
+/// have Notion duplicate a database and pair it with the chosen calendar --
+/// so clicking a calendar navigated to a different provider's permission
+/// page with nothing on screen explaining why. Connecting it to something is
+/// the Syncs list's job now, and needs no round trip at all.
+///
 /// In its own `Suspense`, which is the reason this is still a separate
-/// server function: it is a call to Google, and nothing above it on the page
-/// should wait for one.
-fn google_picker(free: Resource<Result<Vec<GoogleCalendar>, ServerFnError>>) -> impl IntoView {
+/// server function: it is a call to Google, once per connected account, and
+/// nothing above it on the page should wait for one.
+fn google_picker(
+    free: Resource<Result<Vec<GoogleCalendar>, ServerFnError>>,
+    take_calendar: Action<(i64, String, String), Result<Credentials, ServerFnError>>,
+) -> impl IntoView {
     view! {
         <Suspense fallback=|| view! {
             <p class="text-caption text-ink-48">"Loading calendars…"</p>
@@ -2039,41 +2191,40 @@ fn google_picker(free: Resource<Result<Vec<GoogleCalendar>, ServerFnError>>) -> 
                     }.into_any(),
                     Ok(cs) => view! {
                         <p class="text-caption text-ink-48 mb-2">
-                            "Add another calendar from this account:"
+                            "Add another calendar:"
                         </p>
                         <ul class="flex flex-col gap-2">
                             {cs.into_iter().map(|c| {
-                                let href = c.connect_href;
+                                let (conn, id, name) = (c.connection_id, c.id, c.summary);
+                                let label = name.clone();
+                                let primary = c.primary;
                                 view! {
                                     <li>
-                                        <ServerLink
-                                            href=href
-                                            testid="pick-google-calendar"
+                                        <button
+                                            type="button"
+                                            data-testid="pick-google-calendar"
+                                            disabled=move || take_calendar.pending().get()
+                                            on:click=move |_| {
+                                                take_calendar
+                                                    .dispatch((conn, id.clone(), name.clone()));
+                                            }
                                             class="w-full h-11 px-4 inline-flex items-center
-                                                   justify-between gap-2 rounded-xl
-                                                   border border-hairline no-underline
-                                                   hover:bg-pearl"
+                                                   justify-between gap-2 rounded-xl bg-canvas
+                                                   border border-hairline cursor-pointer
+                                                   hover:bg-pearl disabled:opacity-50"
                                         >
-                                            // The chevron, and the colour on
-                                            // the name, are what say "this is
-                                            // a button". Without them the row
-                                            // is a bordered box that happens
-                                            // to be a link, and somebody reads
-                                            // it as a list of calendars they
-                                            // already have.
                                             <span class="text-body text-action truncate">
-                                                {c.summary}
+                                                {label}
                                             </span>
                                             <span class="inline-flex items-center gap-2 shrink-0">
-                                                <Show when=move || c.primary>
+                                                <Show when=move || primary>
                                                     <span class="text-caption text-ink-48">
                                                         "primary"
                                                     </span>
                                                 </Show>
-                                                <span aria-hidden="true"
-                                                      class="text-ink-48">"\u{203a}"</span>
+                                                <span class="text-caption text-action">"Add"</span>
                                             </span>
-                                        </ServerLink>
+                                        </button>
                                     </li>
                                 }
                             }).collect_view()}

@@ -169,6 +169,18 @@ impl NewTarget {
     }
 }
 
+/// One Google grant, as the page lists them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GoogleConnection {
+    pub id: i64,
+    pub email: String,
+    /// Google refused this grant. Per connection, because with two accounts
+    /// one can be dead while the other works, and saying "Google stopped
+    /// accepting you" about both would send somebody to repair a connection
+    /// that is fine.
+    pub broken: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NotionConnection {
     pub id: i64,
@@ -935,19 +947,26 @@ impl Db {
     /// query per page load for a sentence nobody reads. The email is here
     /// because somebody with two Gmail accounts has to know which one this
     /// is before they can decide anything.
-    pub async fn google_connection(&self, account_id: i64) -> Result<Option<(String, bool)>> {
-        let row = sqlx::query(
-            "SELECT email, token_invalid_since
+    pub async fn google_connections(&self, account_id: i64) -> Result<Vec<GoogleConnection>> {
+        let rows = sqlx::query(
+            "SELECT id, email, token_invalid_since
              FROM google_connection WHERE account_id = $1
-             ORDER BY created_at LIMIT 1",
+             ORDER BY created_at, id",
         )
         .bind(account_id)
-        .fetch_optional(&self.pool)
+        .fetch_all(&self.pool)
         .await?;
-        Ok(row.map(|r| {
-            let invalid: Option<chrono::DateTime<chrono::Utc>> = r.get("token_invalid_since");
-            (r.get("email"), invalid.is_some())
-        }))
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                let invalid: Option<chrono::DateTime<chrono::Utc>> = r.get("token_invalid_since");
+                GoogleConnection {
+                    id: r.get("id"),
+                    email: r.get("email"),
+                    broken: invalid.is_some(),
+                }
+            })
+            .collect())
     }
 
     // ---- Notion connections ----
@@ -1005,13 +1024,44 @@ impl Db {
     }
 
     /// The Google grant to write with, for an account that has one.
-    pub async fn google_grant(&self, account_id: i64) -> Result<Option<(i64, String)>> {
-        let row = sqlx::query(
+    pub async fn google_grants(&self, account_id: i64) -> Result<Vec<(i64, String)>> {
+        let rows = sqlx::query(
             "SELECT id, refresh_token FROM google_connection
              WHERE account_id = $1 AND token_invalid_since IS NULL
-             ORDER BY created_at LIMIT 1",
+             ORDER BY created_at, id",
         )
         .bind(account_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| (r.get("id"), r.get("refresh_token")))
+            .collect())
+    }
+
+    /// The grant behind one Google calendar this account holds.
+    ///
+    /// Which account a calendar belongs to is a question only the resource
+    /// row can answer once there are two. Picking the first live grant and
+    /// hoping was the old behaviour, and with a second account connected it
+    /// would mint a token for the wrong one -- then fail on a calendar id
+    /// that account cannot see, which reads as a revoked grant.
+    pub async fn google_grant_for(
+        &self,
+        account_id: i64,
+        calendar_id: &str,
+    ) -> Result<Option<(i64, String)>> {
+        let row = sqlx::query(
+            "SELECT g.id, g.refresh_token
+               FROM resource r
+               JOIN google_connection g ON g.id = r.google_connection_id
+              WHERE r.account_id = $1
+                AND r.kind = 'google_calendar'
+                AND r.external_id = $2
+                AND g.token_invalid_since IS NULL",
+        )
+        .bind(account_id)
+        .bind(calendar_id)
         .fetch_optional(&self.pool)
         .await?;
         Ok(row.map(|r| (r.get("id"), r.get("refresh_token"))))
@@ -1077,19 +1127,42 @@ impl Db {
     /// so the recorded time is when it was *first* seen to fail, not when it
     /// was last retried. The difference matters for telling someone how long
     /// their calendar has been stale.
-    /// Records that Google refused this account's grant.
+    /// Records that Google refused one grant.
     ///
-    /// By account rather than by connection id: the portal discovers this
-    /// while listing calendars, where it has an account and one grant, and
-    /// `google_grant` already picks the single live one.
-    pub async fn mark_google_invalid(&self, account_id: i64) -> Result<()> {
+    /// By connection id, not by account. It used to be by account, which was
+    /// true while an account could only have one Google grant and became a
+    /// bug the moment it could have two: one refusal would mark every
+    /// connection dead, so a second account that was working fine would
+    /// stop, and the page would offer a repair for a grant that never
+    /// failed.
+    ///
+    /// Scoped by account anyway, so a stale id cannot reach somebody else's
+    /// row.
+    pub async fn mark_google_invalid(&self, account_id: i64, connection_id: i64) -> Result<()> {
         sqlx::query(
             "UPDATE google_connection SET token_invalid_since = now()
-             WHERE account_id = $1 AND token_invalid_since IS NULL",
+             WHERE id = $1 AND account_id = $2 AND token_invalid_since IS NULL",
         )
+        .bind(connection_id)
         .bind(account_id)
         .execute(&self.pool)
         .await?;
+        Ok(())
+    }
+
+    /// Forgets one Google grant, and with it every resource reached through
+    /// it.
+    ///
+    /// The cascade is the foreign key's: `resource.google_connection_id`
+    /// references this row `ON DELETE CASCADE`, and `sync_pair` cascades off
+    /// the resources. Nothing in Google is touched -- this is the portal
+    /// forgetting an account, not the account being closed.
+    pub async fn delete_google_connection(&self, account_id: i64, id: i64) -> Result<()> {
+        sqlx::query("DELETE FROM google_connection WHERE id = $1 AND account_id = $2")
+            .bind(id)
+            .bind(account_id)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 

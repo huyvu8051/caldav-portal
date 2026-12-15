@@ -523,15 +523,21 @@ async fn link_duplicated(
         _ => None,
     };
     if let Some(calendar_id) = google_calendar {
+        // The grant that can actually see *this* calendar, not the first
+        // live one. With two Google accounts connected, picking the first
+        // mints a token for the wrong account and then fails on a calendar
+        // id it cannot see -- which surfaces as a revoked grant and sends
+        // somebody to repair a connection that was never broken.
         let Some((google_connection_id, refresh_token)) = server
             .db
-            .google_grant(account_id)
+            .google_grant_for(account_id, calendar_id)
             .await
             .map_err(|e| e.to_string())?
         else {
-            // The grant was revoked between picking and coming back. Saying
-            // so beats a link that exists and cannot sync.
-            return Err("the Google connection is no longer usable".into());
+            // Either the grant was revoked between picking and coming back,
+            // or this calendar was never taken into the portal. Saying so
+            // beats a link that exists and cannot sync.
+            return Err("that Google calendar is not one this account can write to".into());
         };
         let taken: Vec<String> = server
             .db
