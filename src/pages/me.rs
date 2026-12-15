@@ -2041,18 +2041,27 @@ fn NotionSection(
     }
 }
 
-/// The Google accounts, their calendars, and the ones not taken yet.
+/// The Google accounts, each with its calendars -- the ones the portal holds
+/// and the ones it could.
 ///
-/// One block per account, because there can be several. The code read the
-/// first grant and stopped, so connecting a second account succeeded, listed
-/// nothing of theirs, and offered no way to tell the two apart.
+/// One block per account, and everything about that account inside it. The
+/// held calendars and the offered ones used to be two lists with two shapes:
+/// held rows printed the raw Google calendar id, offered rows printed a name
+/// and sometimes an address. Side by side in one section that reads as two
+/// unrelated things.
 ///
-/// Three states per account and not two. "Connected" names the address,
-/// because somebody with two Gmail accounts cannot act on the word alone --
-/// which is doubly true once both are on the page. "Refused" says so and
-/// offers the repair, per account: with two connected, one can be dead while
-/// the other works, and a single banner would send somebody to fix a
-/// connection that is fine.
+/// The id was the worse half. Nobody pastes a Google calendar id anywhere --
+/// unlike a CalDAV collection, which is a URL somebody really does hand to a
+/// client -- and for a *primary* calendar the id is the account's own email,
+/// so the row repeated the block heading directly above it. `google_api.rs`
+/// says this about the id in so many words; the row printed it anyway.
+///
+/// So every row here is now just a name, and which account it belongs to is
+/// the block it sits in.
+///
+/// Three states per account and not two. "Refused" is per account as well:
+/// with two connected, one can be dead while the other works, and a single
+/// banner would send somebody to repair a connection that is fine.
 #[component]
 fn GoogleSection(
     #[prop(into)] accounts: Signal<Vec<GoogleAccount>>,
@@ -2061,8 +2070,9 @@ fn GoogleSection(
     forget_account: Action<i64, Result<Credentials, ServerFnError>>,
     take_calendar: Action<(i64, String, String), Result<Credentials, ServerFnError>>,
 ) -> impl IntoView {
-    // Loaded once for every account. The held calendars are named from the
-    // database, so no row here waits on Google.
+    // One load for every account, read in each block. It is a call to Google
+    // -- once per connected account -- so it stays behind its own `Suspense`
+    // and nothing above it waits.
     let free = Resource::new(|| (), |_| my_google_calendars());
     view! {
         <section class="mb-8" data-testid="section-google">
@@ -2073,8 +2083,8 @@ fn GoogleSection(
                     let id = a.id;
                     let email = a.email.clone();
                     let broken = a.broken;
-                    // This account's calendars, from the database. Matched on
-                    // the address the portfolio put on the row.
+                    // This account's held calendars. Matched on the address
+                    // the portfolio put on the row.
                     let mine = {
                         let email = email.clone();
                         Signal::derive(move || {
@@ -2085,7 +2095,7 @@ fn GoogleSection(
                         })
                     };
                     view! {
-                        <div class="mb-4" data-testid="google-account">
+                        <div class="mb-5" data-testid="google-account">
                             <p class="text-caption text-ink-48 mb-1">{email.clone()}</p>
                             <Show when=move || broken>
                                 <p class="text-caption text-danger mb-2">
@@ -2100,9 +2110,10 @@ fn GoogleSection(
                                            no-underline h-11"
                                 />
                             </Show>
+
                             <Show when=move || !mine.get().is_empty()>
                                 <div class="rounded-lg bg-canvas border border-hairline
-                                            divide-y divide-divider-soft">
+                                            divide-y divide-divider-soft mb-2">
                                     <For
                                         each=move || mine.get()
                                         key=|r| (r.id, r.name.clone())
@@ -2111,12 +2122,8 @@ fn GoogleSection(
                                         {
                                             let rid = r.id;
                                             view! {
-                                                <div class="px-4 py-3" data-testid="google-row">
+                                                <div class="px-4 py-2" data-testid="google-row">
                                                     <p class="text-body">{r.name.clone()}</p>
-                                                    <p class="text-caption text-ink-48 break-all
-                                                              font-mono">
-                                                        {r.external_id.clone()}
-                                                    </p>
                                                     <ConfirmButton
                                                         label="Remove from portal"
                                                         testid="forget-google"
@@ -2137,6 +2144,9 @@ fn GoogleSection(
                                     </For>
                                 </div>
                             </Show>
+
+                            {offerings(free, id, take_calendar)}
+
                             <ConfirmButton
                                 label="Disconnect this account"
                                 testid="forget-google-account"
@@ -2155,133 +2165,112 @@ fn GoogleSection(
                 }
             </For>
 
-            {google_picker(free, take_calendar)}
-
-            // Always offered, not only when nothing is connected. The button
-            // used to disappear the moment one account was connected, which
-            // is exactly when somebody wants to add their second.
             <ServerLink
                 href="/google/connect"
-                // "another" only once there is a first. The same button
-                // either way -- Google's own screen is where the account is
-                // chosen, so a second connect is the same round trip.
                 // Worded to read the same whether this is the first account
                 // or the fourth. The button used to disappear once one was
                 // connected, which is exactly the moment somebody wants to
-                // add the next -- and `ServerLink` takes a plain label, so
-                // "another" would mean two links under a `Show` for a word.
+                // add the next.
                 label="Connect a Google account"
                 testid="connect-google"
                 button=true
-                class="w-full h-11 mt-3 inline-flex items-center justify-center rounded-full
+                class="w-full h-11 inline-flex items-center justify-center rounded-full
                        bg-canvas border border-hairline text-action text-body no-underline"
             />
         </section>
     }
 }
 
-/// The Google calendars the portal does not hold yet, each a way to take one.
+/// One account's calendars that the portal does not hold yet.
 ///
-/// Taking one records it and nothing else. These rows used to be links to
+/// Adding one records it and nothing else. These rows used to be links to
 /// Notion's consent screen, because the only way to make a link once was to
 /// have Notion duplicate a database and pair it with the chosen calendar --
 /// so clicking a calendar navigated to a different provider's permission
 /// page with nothing on screen explaining why. Connecting it to something is
 /// the Syncs list's job now, and needs no round trip at all.
-///
-/// In its own `Suspense`, which is the reason this is still a separate
-/// server function: it is a call to Google, once per connected account, and
-/// nothing above it on the page should wait for one.
-fn google_picker(
+fn offerings(
     free: Resource<Result<Vec<GoogleCalendar>, ServerFnError>>,
+    connection_id: i64,
     take_calendar: Action<(i64, String, String), Result<Credentials, ServerFnError>>,
 ) -> impl IntoView {
     view! {
         <Suspense fallback=|| view! {
-            <p class="text-caption text-ink-48">"Loading calendars…"</p>
+            <p class="text-caption text-ink-48 mb-2">"Loading calendars…"</p>
         }>
             {move || Suspend::new(async move {
                 match free.await {
                     Err(e) => view! {
-                        <p class="text-caption text-danger">
+                        <p class="text-caption text-danger mb-2">
                             {format!("Could not read your calendars: {e}")}
                         </p>
                     }.into_any(),
-                    Ok(cs) if cs.is_empty() => view! {
-                        // Not an error, and two different facts worth not
-                        // collapsing: the portal holds every calendar
-                        // already, or every remaining one is read-only.
-                        // Either way there is nothing to offer, and saying
-                        // so is kinder than an empty box.
-                        <p class="text-caption text-ink-48">
-                            "No other calendars you can write to."
-                        </p>
-                    }.into_any(),
-                    Ok(cs) => view! {
-                        <p class="text-caption text-ink-48 mb-2">
-                            "Add another calendar:"
-                        </p>
-                        <ul class="flex flex-col gap-2">
-                            {
-                            // Shown only when the list spans more than one
-                            // account. With one connected it is the same
-                            // address on every row and says nothing; with
-                            // two, a calendar called "Work" in both is
-                            // otherwise two identical rows, and picking the
-                            // wrong one is discovered a long way downstream.
-                            let many = cs
-                                .iter()
-                                .map(|c| c.connection_id)
-                                .collect::<std::collections::HashSet<_>>()
-                                .len()
-                                > 1;
-                            cs.into_iter().map(move |c| {
-                                let (conn, id, name) = (c.connection_id, c.id, c.summary);
-                                let label = name.clone();
-                                let whose = c.email.clone();
-                                let primary = c.primary;
-                                view! {
-                                    <li>
-                                        <button
-                                            type="button"
-                                            data-testid="pick-google-calendar"
-                                            disabled=move || take_calendar.pending().get()
-                                            on:click=move |_| {
-                                                take_calendar
-                                                    .dispatch((conn, id.clone(), name.clone()));
-                                            }
-                                            class="w-full min-h-11 py-2 px-4 inline-flex
-                                                   items-center justify-between gap-2
-                                                   rounded-xl bg-canvas border border-hairline
-                                                   cursor-pointer hover:bg-pearl
-                                                   disabled:opacity-50"
-                                        >
-                                            <span class="flex flex-col items-start min-w-0">
+                    Ok(all) => {
+                        let mine: Vec<GoogleCalendar> = all
+                            .into_iter()
+                            .filter(|c| c.connection_id == connection_id)
+                            .collect();
+                        if mine.is_empty() {
+                            // Not an error, and two different facts worth
+                            // not collapsing: the portal holds every
+                            // calendar of this account already, or every
+                            // remaining one is read-only. Either way there
+                            // is nothing to offer.
+                            return view! {
+                                <p class="text-caption text-ink-48 mb-2">
+                                    "No other calendars you can write to."
+                                </p>
+                            }.into_any();
+                        }
+                        view! {
+                            <ul class="flex flex-col gap-2 mb-2">
+                                {mine.into_iter().map(|c| {
+                                    let (conn, id, name) = (c.connection_id, c.id, c.summary);
+                                    let label = name.clone();
+                                    let primary = c.primary;
+                                    view! {
+                                        <li>
+                                            <button
+                                                type="button"
+                                                data-testid="pick-google-calendar"
+                                                disabled=move || take_calendar.pending().get()
+                                                on:click=move |_| {
+                                                    take_calendar.dispatch(
+                                                        (conn, id.clone(), name.clone()),
+                                                    );
+                                                }
+                                                class="w-full h-11 px-4 inline-flex items-center
+                                                       justify-between gap-2 rounded-xl
+                                                       bg-canvas border border-hairline
+                                                       cursor-pointer hover:bg-pearl
+                                                       disabled:opacity-50"
+                                            >
                                                 <span class="text-body text-action truncate">
                                                     {label}
                                                 </span>
-                                                <Show when=move || many>
-                                                    <span class="text-caption text-ink-48
-                                                                 truncate">
-                                                        {whose.clone()}
+                                                <span class="inline-flex items-center gap-2
+                                                             shrink-0">
+                                                    // Google's own word for the calendar that
+                                                    // came with the account. Its id is the
+                                                    // address, so without the badge it is
+                                                    // indistinguishable from a secondary one
+                                                    // somebody happened to name after an email.
+                                                    <Show when=move || primary>
+                                                        <span class="text-caption text-ink-48">
+                                                            "primary"
+                                                        </span>
+                                                    </Show>
+                                                    <span class="text-caption text-action">
+                                                        "Add"
                                                     </span>
-                                                </Show>
-                                            </span>
-                                            <span class="inline-flex items-center gap-2 shrink-0">
-                                                <Show when=move || primary>
-                                                    <span class="text-caption text-ink-48">
-                                                        "primary"
-                                                    </span>
-                                                </Show>
-                                                <span class="text-caption text-action">"Add"</span>
-                                            </span>
-                                        </button>
-                                    </li>
-                                }
-                            }).collect_view()
-                            }
-                        </ul>
-                    }.into_any(),
+                                                </span>
+                                            </button>
+                                        </li>
+                                    }
+                                }).collect_view()}
+                            </ul>
+                        }.into_any()
+                    }
                 }
             })}
         </Suspense>
