@@ -2140,8 +2140,26 @@ fn GoogleSection(
                                                        justify-between gap-3"
                                                 data-testid="google-row"
                                             >
-                                                <span class="text-body truncate">
-                                                    {r.name.clone()}
+                                                <span class="flex flex-col min-w-0">
+                                                    <span class="text-body truncate">
+                                                        {r.name.clone()}
+                                                    </span>
+                                                    // What being "in the portal" is *for*.
+                                                    // Without it a held calendar and one
+                                                    // that is merely listed look identical
+                                                    // and only the verb on the right
+                                                    // differs -- which describes the
+                                                    // action, not the state. Same words as
+                                                    // the CalDAV section, because it is the
+                                                    // same fact.
+                                                    <span class="text-caption text-ink-48">
+                                                        {match r.syncs {
+                                                            0 => "Added · nothing syncs here \
+                                                                  yet".to_string(),
+                                                            1 => "Added · 1 sync".to_string(),
+                                                            n => format!("Added · {n} syncs"),
+                                                        }}
+                                                    </span>
                                                 </span>
                                                 <ConfirmButton
                                                     label="Remove"
@@ -2248,17 +2266,28 @@ fn offerings(
                                     class="px-4 py-2 flex items-center justify-between gap-3"
                                     data-testid="google-row"
                                 >
-                                    <span class="flex items-center gap-2 min-w-0">
-                                        <span class="text-body truncate">{label}</span>
-                                        // Google's own word for the calendar that came with
-                                        // the account. Its id is the address, so without the
-                                        // badge it is indistinguishable from a secondary one
-                                        // somebody happened to name after an email.
-                                        <Show when=move || primary>
-                                            <span class="text-caption text-ink-48 shrink-0">
-                                                "primary"
-                                            </span>
-                                        </Show>
+                                    <span class="flex flex-col min-w-0">
+                                        <span class="flex items-center gap-2 min-w-0">
+                                            <span class="text-body truncate">{label}</span>
+                                            // Google's own word for the calendar that came
+                                            // with the account. Its id is the address, so
+                                            // without the badge it is indistinguishable
+                                            // from a secondary one somebody happened to
+                                            // name after an email.
+                                            <Show when=move || primary>
+                                                <span class="text-caption text-ink-48 shrink-0">
+                                                    "primary"
+                                                </span>
+                                            </Show>
+                                        </span>
+                                        // The other half of the pair above. "Add" says what
+                                        // the button does; this says why the row is not
+                                        // like the ones over it, and what adding it buys --
+                                        // only a calendar the portal holds can be picked in
+                                        // the Syncs list.
+                                        <span class="text-caption text-ink-48">
+                                            "Not added · cannot be synced yet"
+                                        </span>
                                     </span>
                                     <button
                                         type="button"
