@@ -68,6 +68,14 @@ pub struct GoogleAccount {
     pub broken: bool,
 }
 
+/// One OAuth 2.1 grant issued to an AI client (ChatGPT, Claude, etc.).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct McpConnectionRow {
+    pub id: i64,
+    pub client_name: String,
+    pub detail: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Credentials {
     pub email: String,
@@ -129,6 +137,10 @@ pub struct Credentials {
     /// pays; a trial is still worth selling to, and that decision lives in
     /// `AccessLevel::can_subscribe` so this cannot drift from it.
     pub can_subscribe: bool,
+    /// Remote Streamable HTTP MCP URL (`<base_url>/mcp`) for ChatGPT/Claude.
+    pub mcp_url: String,
+    /// Active OAuth 2.1 connections granted to AI assistants.
+    pub mcp_connections: Vec<McpConnectionRow>,
 }
 
 /// Everything the server knows about the signed-in person, provisioning the
@@ -189,6 +201,8 @@ pub async fn my_credentials() -> Result<Option<Credentials>, ServerFnError> {
             plan: plan_line(&level),
             plan_over: !level.has_room(),
             can_subscribe: level.can_subscribe(),
+            mcp_url: mcp_endpoint(&server.base_url),
+            mcp_connections: mcp_connections_for(&server, account_id).await?,
         }));
     }
 
@@ -247,6 +261,8 @@ pub async fn my_credentials() -> Result<Option<Credentials>, ServerFnError> {
             plan: plan_line(&level),
             plan_over: !level.has_room(),
             can_subscribe: level.can_subscribe(),
+            mcp_url: mcp_endpoint(&server.base_url),
+            mcp_connections: mcp_connections_for(&server, account_id).await?,
         }));
     }
 
@@ -292,6 +308,8 @@ pub async fn my_credentials() -> Result<Option<Credentials>, ServerFnError> {
         plan: plan_line(&level),
         plan_over: !level.has_room(),
         can_subscribe: level.can_subscribe(),
+        mcp_url: mcp_endpoint(&server.base_url),
+        mcp_connections: mcp_connections_for(&server, account_id).await?,
     }))
 }
 
@@ -377,6 +395,37 @@ mod webcaldav_link_tests {
 /// and then one day a cap and a button asking for money. Saying nothing is
 /// only kind when there is nothing to say, and "this stops on the 1st of
 /// June" is something to say.
+#[cfg(feature = "ssr")]
+fn mcp_endpoint(base_url: &str) -> String {
+    format!("{}/mcp", base_url.trim_end_matches('/'))
+}
+
+#[cfg(feature = "ssr")]
+async fn mcp_connections_for(
+    server: &crate::state::ServerState,
+    account_id: i64,
+) -> Result<Vec<McpConnectionRow>, ServerFnError> {
+    let rows = server
+        .db
+        .list_mcp_connections(account_id)
+        .await
+        .map_err(|e| ServerFnError::new(format!("mcp connection lookup failed: {e}")))?;
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            let detail = match r.last_used_at {
+                Some(t) => format!("Last used {}", t.format("%-d %b %Y")),
+                None => format!("Connected {}", r.created_at.format("%-d %b %Y")),
+            };
+            McpConnectionRow {
+                id: r.id,
+                client_name: r.client_name,
+                detail,
+            }
+        })
+        .collect())
+}
+
 #[cfg(feature = "ssr")]
 fn plan_line(level: &crate::billing::AccessLevel) -> String {
     use crate::billing::AccessLevel;
@@ -784,6 +833,8 @@ pub async fn rotate_password() -> Result<Credentials, ServerFnError> {
         plan: plan_line(&level),
         plan_over: !level.has_room(),
         can_subscribe: level.can_subscribe(),
+        mcp_url: mcp_endpoint(&server.base_url),
+        mcp_connections: mcp_connections_for(&server, account_id).await?,
     })
 }
 
@@ -836,7 +887,23 @@ async fn fresh(
         plan: plan_line(&level),
         plan_over: !level.has_room(),
         can_subscribe: level.can_subscribe(),
+        mcp_url: mcp_endpoint(&server.base_url),
+        mcp_connections: mcp_connections_for(server, account_id).await?,
     })
+}
+
+/// Revokes one OAuth 2.1 AI assistant grant immediately.
+#[server]
+pub async fn revoke_mcp_access(token_id: i64) -> Result<Credentials, ServerFnError> {
+    let Some((server, account_id)) = session().await? else {
+        return Err(ServerFnError::new("not signed in"));
+    };
+    server
+        .db
+        .revoke_mcp_connection(account_id, token_id)
+        .await
+        .map_err(|e| ServerFnError::new(e.to_string()))?;
+    fresh(&server, account_id).await
 }
 
 /// Removes one sync. Both sides stay exactly as they were.
@@ -1154,6 +1221,10 @@ pub fn Me() -> impl IntoView {
         let id = *id;
         async move { forget_google_account(id).await }
     });
+    let revoke_mcp = Action::new(|id: &i64| {
+        let id = *id;
+        async move { revoke_mcp_access(id).await }
+    });
 
     view! {
       <Column class="py-8">
@@ -1193,6 +1264,7 @@ pub fn Me() -> impl IntoView {
                             new_calendar.value(),
                             link_up.value(),
                             forget_account.value(),
+                            revoke_mcp.value(),
                         ] {
                             Effect::new(move |_| {
                                 if let Some(Ok(fresh)) = value.get() {
@@ -1212,6 +1284,7 @@ pub fn Me() -> impl IntoView {
                                 new_calendar=new_calendar
                                 link_up=link_up
                                 forget_account=forget_account
+                                revoke_mcp=revoke_mcp
                             />
                         }
                         .into_any()
@@ -1270,6 +1343,7 @@ fn CredentialCard(
     new_calendar: Action<String, Result<Credentials, ServerFnError>>,
     link_up: Action<(i64, i64), Result<Credentials, ServerFnError>>,
     forget_account: Action<i64, Result<Credentials, ServerFnError>>,
+    revoke_mcp: Action<i64, Result<Credentials, ServerFnError>>,
 ) -> impl IntoView {
     view! {
         <Title text="Your account"/>
@@ -1452,6 +1526,7 @@ fn CredentialCard(
         <ActionError action=new_calendar what="The calendar was not created"/>
         <ActionError action=link_up what="They were not connected"/>
         <ActionError action=forget_account what="The account was not disconnected"/>
+        <ActionError action=revoke_mcp what="Access was not revoked"/>
 
         // Three lists and a mapping, which is what the account actually is.
         //
@@ -1481,6 +1556,11 @@ fn CredentialCard(
             targets=Signal::derive(move || credentials.get().targets)
             drop_sync=drop_sync
             link_up=link_up
+        />
+
+        <AiSection
+            credentials=credentials
+            revoke_mcp=revoke_mcp
         />
 
         <div class="mt-8">
@@ -2170,5 +2250,135 @@ fn SyncTable(
                 </p>
             </Show>
         </section>
+    }
+}
+
+/// Ready-to-paste `langmail/caldav-mcp` snippet for Claude Desktop / Cursor / VS Code.
+pub fn caldav_mcp_config(server: &str, username: &str, password: &str) -> String {
+    serde_json::to_string_pretty(&serde_json::json!({
+        "mcpServers": {
+            "caldav-mcp": {
+                "command": "npx",
+                "args": ["-y", "caldav-mcp"],
+                "env": {
+                    "CALDAV_BASE_URL": server,
+                    "CALDAV_USERNAME": username,
+                    "CALDAV_PASSWORD": password,
+                }
+            }
+        }
+    }))
+    .unwrap_or_default()
+}
+
+/// AI assistant connections: remote OAuth 2.1 `/mcp` + local `caldav-mcp` config.
+#[component]
+fn AiSection(
+    #[prop(into)] credentials: Signal<Credentials>,
+    revoke_mcp: Action<i64, Result<Credentials, ServerFnError>>,
+) -> impl IntoView {
+    let snippet = Signal::derive(move || {
+        let c = credentials.get();
+        caldav_mcp_config(&c.server, &c.username, &c.password)
+    });
+    let (copied_snippet, set_copied_snippet) = signal(false);
+
+    let copy_snippet = move |_| {
+        crate::ui::copy_to_clipboard(&snippet.get());
+        set_copied_snippet.set(true);
+        set_timeout(
+            move || set_copied_snippet.set(false),
+            std::time::Duration::from_millis(1500),
+        );
+    };
+
+    view! {
+        <section class="mb-8" data-testid="section-ai">
+            <h3 class="text-caption font-semibold text-ink-48 mb-2">"Connect AI"</h3>
+
+            <div class="rounded-lg bg-canvas border border-hairline divide-y divide-divider-soft">
+                <CopyRow
+                    label="ChatGPT & Claude (MCP URL)"
+                    value=Signal::derive(move || credentials.get().mcp_url)
+                    testid="mcp-url"
+                />
+                <div class="px-4 py-3">
+                    <p class="text-fine text-ink-48">
+                        "Add this URL as an OAuth connector in ChatGPT or Claude, then sign in with this account."
+                    </p>
+                </div>
+            </div>
+
+            <Show when=move || !credentials.get().mcp_connections.is_empty()>
+                <div class="rounded-lg bg-canvas border border-hairline divide-y divide-divider-soft mt-3">
+                    <For
+                        each=move || credentials.get().mcp_connections
+                        key=|c| (c.id, c.detail.clone())
+                        let:c
+                    >
+                        {
+                            let id = c.id;
+                            view! {
+                                <div class="px-4 py-3" data-testid="mcp-connection-row">
+                                    <p class="text-body">{c.client_name.clone()}</p>
+                                    <p class="text-caption text-ink-48">{c.detail.clone()}</p>
+                                    <ConfirmButton
+                                        label="Revoke access"
+                                        testid="revoke-mcp"
+                                        question="Disconnect this AI assistant? Its token stops working immediately."
+                                        confirm="Revoke access"
+                                        pending=Signal::derive(move || revoke_mcp.pending().get())
+                                        on_confirm=Callback::new(move |()| {
+                                            revoke_mcp.dispatch(id);
+                                        })
+                                    />
+                                </div>
+                            }
+                        }
+                    </For>
+                </div>
+            </Show>
+
+            <div class="rounded-lg bg-canvas border border-hairline p-4 mt-3">
+                <p class="text-caption font-semibold mb-1">"Claude Desktop, Cursor & VS Code"</p>
+                <p class="text-fine text-ink-48 mb-3">
+                    "Paste into your MCP config file (uses "
+                    <code class="font-mono">"npx -y caldav-mcp"</code>
+                    ")."
+                </p>
+                <pre
+                    data-testid="caldav-mcp-snippet"
+                    class="rounded-sm bg-parchment p-3 text-fine font-mono overflow-x-auto whitespace-pre"
+                >{move || snippet.get()}</pre>
+                <button
+                    type="button"
+                    data-testid="copy-caldav-mcp"
+                    on:click=copy_snippet
+                    class="w-full h-11 mt-3 inline-flex items-center justify-center gap-2
+                           rounded-full bg-canvas border border-hairline text-action
+                           text-body cursor-pointer"
+                >
+                    <span class="material-symbols-outlined text-[18px]" aria-hidden="true">
+                        {move || if copied_snippet.get() { "check" } else { "content_copy" }}
+                    </span>
+                    <span>{move || if copied_snippet.get() { "Copied" } else { "Copy MCP config" }}</span>
+                </button>
+            </div>
+        </section>
+    }
+}
+
+#[cfg(test)]
+mod ai_snippet_tests {
+    use super::caldav_mcp_config;
+
+    #[test]
+    fn snippet_is_valid_json_carrying_credentials() {
+        let raw = caldav_mcp_config("https://caldav.opendiy.vn", "u7", "pw\"123");
+        let parsed: serde_json::Value = serde_json::from_str(&raw).expect("valid json");
+        let env = &parsed["mcpServers"]["caldav-mcp"]["env"];
+        assert_eq!(env["CALDAV_BASE_URL"], "https://caldav.opendiy.vn");
+        assert_eq!(env["CALDAV_USERNAME"], "u7");
+        assert_eq!(env["CALDAV_PASSWORD"], "pw\"123");
     }
 }

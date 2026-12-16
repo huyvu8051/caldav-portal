@@ -24,6 +24,9 @@ subtle = { version = "2", optional = true }
 
 # ssr-only
 anyhow = { version = "1", optional = true }
+base64 = { version = "0.22", optional = true }
+quick-xml = { version = "0.37", optional = true }
+uuid = { version = "1", features = ["v4"], optional = true }
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "chrono", "macros"], optional = true }
 chrono = { version = "0.4", features = ["serde"], optional = true }
 # openidconnect directly rather than axum-oidc. notion-caldav-saas uses
@@ -73,6 +76,9 @@ web-sys = { version = "0.3", features = ["Window", "Navigator", "Clipboard", "Hi
 [features]
 ssr = [
     "dep:anyhow",
+    "dep:base64",
+    "dep:quick-xml",
+    "dep:uuid",
     "dep:hmac",
     "dep:sha2",
     "dep:subtle",

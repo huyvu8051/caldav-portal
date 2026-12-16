@@ -314,11 +314,11 @@ pub fn CopyRow(
 /// A no-op on the server, which is not a degraded case: this only ever runs
 /// from a click, and a click only exists after hydration.
 #[cfg(feature = "hydrate")]
-fn copy_to_clipboard(text: &str) {
+pub(crate) fn copy_to_clipboard(text: &str) {
     if let Some(window) = web_sys::window() {
         let _ = window.navigator().clipboard().write_text(text);
     }
 }
 
 #[cfg(not(feature = "hydrate"))]
-fn copy_to_clipboard(_text: &str) {}
+pub(crate) fn copy_to_clipboard(_text: &str) {}

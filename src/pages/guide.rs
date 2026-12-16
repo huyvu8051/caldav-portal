@@ -150,7 +150,35 @@ pub fn Guide() -> impl IntoView {
                 </p>
             </Step>
 
-            <Step number=7 title="When something stops syncing">
+            <Step number=7 title="AI assistants: ChatGPT, Claude, Cursor">
+                <p>
+                    "For "
+                    <b>"ChatGPT"</b>
+                    " or "
+                    <b>"Claude.ai"</b>
+                    ", copy the "
+                    <b>"MCP server URL"</b>
+                    " from "
+                    <A href="/me" attr:class="text-action no-underline">"Your calendars"</A>
+                    " and add it as a custom OAuth connector. Sign in with this account and approve access."
+                </p>
+                <p>
+                    "For "
+                    <b>"Claude Desktop, Cursor, or VS Code"</b>
+                    ", copy the ready-to-paste "
+                    <code class="font-mono text-caption">"caldav-mcp"</code>
+                    " config block from "
+                    <A href="/me" attr:class="text-action no-underline">"Your calendars"</A>
+                    " into your MCP config file (requires Node.js)."
+                </p>
+                <Note>
+                    "Events created by an AI assistant in a calendar synced with Notion flow back to Notion automatically. You can revoke any remote AI connection from "
+                    <A href="/me" attr:class="text-action no-underline">"Your calendars"</A>
+                    "."
+                </Note>
+            </Step>
+
+            <Step number=8 title="When something stops syncing">
                 <p>
                     "If Notion revokes access — you removed the integration, or the workspace
                      changed hands — the affected calendars stop updating and "

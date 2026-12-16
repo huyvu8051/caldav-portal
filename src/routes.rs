@@ -84,7 +84,8 @@ pub async fn callback(
 
     // Consumes the row. A replayed callback finds nothing and is refused,
     // which is the point of doing this before the token exchange.
-    let Ok(Some((verifier, nonce))) = server.db.finish_login(&state).await else {
+    let Ok(Some((verifier, nonce, return_to))) = server.db.finish_login_with_return(&state).await
+    else {
         tracing::warn!("callback with an unknown or expired state");
         return Redirect::to("/?error=expired").into_response();
     };
@@ -119,9 +120,14 @@ pub async fn callback(
         return Redirect::to("/?error=db").into_response();
     }
 
+    let destination = return_to
+        .as_deref()
+        .filter(|p| crate::mcp_oauth::is_safe_oauth_return_path(p))
+        .unwrap_or("/me");
+
     (
         jar.add(session_cookie(sid, server.secure_cookies)),
-        Redirect::to("/me"),
+        Redirect::to(destination),
     )
         .into_response()
 }

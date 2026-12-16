@@ -91,14 +91,21 @@ async fn main() -> anyhow::Result<()> {
     if paddle.is_none() {
         tracing::info!("PADDLE_* unset: billing routes are not mounted");
     }
+    let caldav_public_url = env::var("CALDAV_PUBLIC_URL")
+        .map_err(|_| anyhow::anyhow!("CALDAV_PUBLIC_URL is not set (what a phone types in)"))?;
+    let caldav_internal_url = env::var("CALDAV_INTERNAL_URL")
+        .ok()
+        .map(|u| u.trim().to_string())
+        .filter(|u| !u.is_empty())
+        .unwrap_or_else(|| caldav_public_url.clone());
     let server_state = caldav_portal::state::ServerState {
         db,
         oidc,
         caldav,
         notion,
         google,
-        caldav_public_url: env::var("CALDAV_PUBLIC_URL")
-            .map_err(|_| anyhow::anyhow!("CALDAV_PUBLIC_URL is not set (what a phone types in)"))?,
+        caldav_public_url,
+        caldav_internal_url,
         // Optional: without it `/me` simply does not offer the web calendar.
         webcaldav_url: env::var("WEBCALDAV_URL")
             .ok()
@@ -155,6 +162,48 @@ async fn main() -> anyhow::Result<()> {
         .route(
             "/google/callback",
             axum::routing::get(caldav_portal::routes::google_callback),
+        )
+        .route(
+            "/.well-known/oauth-protected-resource",
+            axum::routing::get(caldav_portal::mcp_oauth::protected_resource_metadata)
+                .options(caldav_portal::mcp_oauth::cors_preflight),
+        )
+        .route(
+            "/.well-known/oauth-protected-resource/mcp",
+            axum::routing::get(caldav_portal::mcp_oauth::protected_resource_metadata)
+                .options(caldav_portal::mcp_oauth::cors_preflight),
+        )
+        .route(
+            "/.well-known/oauth-authorization-server",
+            axum::routing::get(caldav_portal::mcp_oauth::authorization_server_metadata)
+                .options(caldav_portal::mcp_oauth::cors_preflight),
+        )
+        .route(
+            "/oauth/register",
+            axum::routing::post(caldav_portal::mcp_oauth::register_client)
+                .options(caldav_portal::mcp_oauth::cors_preflight),
+        )
+        .route(
+            "/oauth/authorize",
+            axum::routing::get(caldav_portal::mcp_oauth::authorize_get)
+                .post(caldav_portal::mcp_oauth::authorize_post),
+        )
+        .route(
+            "/oauth/token",
+            axum::routing::post(caldav_portal::mcp_oauth::token_exchange)
+                .options(caldav_portal::mcp_oauth::cors_preflight),
+        )
+        .route(
+            "/oauth/revoke",
+            axum::routing::post(caldav_portal::mcp_oauth::revoke_token)
+                .options(caldav_portal::mcp_oauth::cors_preflight),
+        )
+        .route(
+            "/mcp",
+            axum::routing::post(caldav_portal::mcp::mcp_post)
+                .get(caldav_portal::mcp::mcp_get)
+                .delete(caldav_portal::mcp::mcp_delete)
+                .options(caldav_portal::mcp_oauth::cors_preflight),
         )
         .leptos_routes(&leptos_options, routes, {
             let options = leptos_options.clone();

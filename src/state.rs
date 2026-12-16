@@ -20,6 +20,9 @@ pub struct ServerState {
     /// from the admin URL: that one points at a port on a loopback or cluster
     /// address, and is never reachable from a phone.
     pub caldav_public_url: String,
+    /// CalDAV origin used by server-side requests (`/mcp`). Defaults to
+    /// `caldav_public_url` unless `CALDAV_INTERNAL_URL` is set.
+    pub caldav_internal_url: String,
     /// The web calendar to hand somebody over to, if one is deployed.
     ///
     /// `None` and the button does not appear -- the same shape as the Paddle

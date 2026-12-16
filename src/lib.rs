@@ -20,6 +20,10 @@ pub mod google_api;
 #[cfg(feature = "ssr")]
 pub mod google_oauth;
 #[cfg(feature = "ssr")]
+pub mod mcp;
+#[cfg(feature = "ssr")]
+pub mod mcp_oauth;
+#[cfg(feature = "ssr")]
 pub mod mobileconfig;
 #[cfg(feature = "ssr")]
 pub mod notion_api;

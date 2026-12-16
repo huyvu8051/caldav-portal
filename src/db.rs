@@ -232,6 +232,8 @@ impl Db {
             include_str!("../migrations/0001_schema.sql"),
             "\n",
             include_str!("../migrations/0002_upgrade_from_calendar_link.sql"),
+            "\n",
+            include_str!("../migrations/0003_mcp_oauth.sql"),
         ))
         .execute(&mut *tx)
         .await?;
@@ -1250,12 +1252,27 @@ impl Db {
     }
 
     pub async fn start_login(&self, state: &str, verifier: &str, nonce: &str) -> Result<()> {
-        sqlx::query("INSERT INTO login_flow (state, pkce_verifier, nonce) VALUES ($1, $2, $3)")
-            .bind(state)
-            .bind(verifier)
-            .bind(nonce)
-            .execute(&self.pool)
-            .await?;
+        self.start_login_returning(state, verifier, nonce, None)
+            .await
+    }
+
+    pub async fn start_login_returning(
+        &self,
+        state: &str,
+        verifier: &str,
+        nonce: &str,
+        return_to: Option<&str>,
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO login_flow (state, pkce_verifier, nonce, return_to)
+             VALUES ($1, $2, $3, $4)",
+        )
+        .bind(state)
+        .bind(verifier)
+        .bind(nonce)
+        .bind(return_to)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 
@@ -1266,14 +1283,362 @@ impl Db {
     /// The 10-minute bound is here rather than in a sweeper so that an old
     /// row cannot be used even if nothing has swept yet.
     pub async fn finish_login(&self, state: &str) -> Result<Option<(String, String)>> {
+        Ok(self
+            .finish_login_with_return(state)
+            .await?
+            .map(|(v, n, _)| (v, n)))
+    }
+
+    pub async fn finish_login_with_return(
+        &self,
+        state: &str,
+    ) -> Result<Option<(String, String, Option<String>)>> {
         let row = sqlx::query(
             "DELETE FROM login_flow
              WHERE state = $1 AND created_at > now() - interval '10 minutes'
-             RETURNING pkce_verifier, nonce",
+             RETURNING pkce_verifier, nonce, return_to",
         )
         .bind(state)
         .fetch_optional(&self.pool)
         .await?;
-        Ok(row.map(|r| (r.get("pkce_verifier"), r.get("nonce"))))
+        Ok(row.map(|r| (r.get("pkce_verifier"), r.get("nonce"), r.get("return_to"))))
     }
+
+    // ---- MCP OAuth 2.1 ----
+
+    pub async fn create_mcp_client(
+        &self,
+        client_id: &str,
+        client_secret_hash: Option<&str>,
+        client_name: &str,
+        redirect_uris: &[String],
+        auth_method: &str,
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO mcp_oauth_client
+                 (client_id, client_secret_hash, client_name, redirect_uris, token_endpoint_auth_method)
+             VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(client_id)
+        .bind(client_secret_hash)
+        .bind(client_name)
+        .bind(redirect_uris)
+        .bind(auth_method)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn mcp_client(&self, client_id: &str) -> Result<Option<McpOAuthClient>> {
+        let row = sqlx::query(
+            "SELECT client_id, client_secret_hash, client_name, redirect_uris,
+                    token_endpoint_auth_method
+               FROM mcp_oauth_client
+              WHERE client_id = $1",
+        )
+        .bind(client_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|r| McpOAuthClient {
+            client_id: r.get("client_id"),
+            client_secret_hash: r.get("client_secret_hash"),
+            client_name: r.get("client_name"),
+            redirect_uris: r.get("redirect_uris"),
+            auth_method: r.get("token_endpoint_auth_method"),
+        }))
+    }
+
+    pub async fn start_mcp_consent(&self, flow: &McpConsentFlow) -> Result<()> {
+        let expires = Utc::now() + Duration::minutes(10);
+        sqlx::query(
+            "INSERT INTO mcp_consent_flow
+                 (csrf, account_id, client_id, client_name, redirect_uri, state,
+                  code_challenge, scope, resource, expires_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+        )
+        .bind(&flow.csrf)
+        .bind(flow.account_id)
+        .bind(&flow.client_id)
+        .bind(&flow.client_name)
+        .bind(&flow.redirect_uri)
+        .bind(&flow.state)
+        .bind(&flow.code_challenge)
+        .bind(&flow.scope)
+        .bind(&flow.resource)
+        .bind(expires)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn finish_mcp_consent(
+        &self,
+        csrf: &str,
+        account_id: i64,
+    ) -> Result<Option<McpConsentFlow>> {
+        let row = sqlx::query(
+            "DELETE FROM mcp_consent_flow
+              WHERE csrf = $1 AND account_id = $2 AND expires_at > now()
+              RETURNING csrf, account_id, client_id, client_name, redirect_uri,
+                        state, code_challenge, scope, resource",
+        )
+        .bind(csrf)
+        .bind(account_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|r| McpConsentFlow {
+            csrf: r.get("csrf"),
+            account_id: r.get("account_id"),
+            client_id: r.get("client_id"),
+            client_name: r.get("client_name"),
+            redirect_uri: r.get("redirect_uri"),
+            state: r.get("state"),
+            code_challenge: r.get("code_challenge"),
+            scope: r.get("scope"),
+            resource: r.get("resource"),
+        }))
+    }
+
+    pub async fn create_mcp_code(&self, code: &McpOAuthCode) -> Result<()> {
+        let expires = Utc::now() + Duration::minutes(5);
+        sqlx::query(
+            "INSERT INTO mcp_oauth_code
+                 (code_hash, account_id, client_id, client_name, redirect_uri,
+                  code_challenge, scope, resource, expires_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+        )
+        .bind(&code.code_hash)
+        .bind(code.account_id)
+        .bind(&code.client_id)
+        .bind(&code.client_name)
+        .bind(&code.redirect_uri)
+        .bind(&code.code_challenge)
+        .bind(&code.scope)
+        .bind(&code.resource)
+        .bind(expires)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Single-use consumption so replaying an authorization code fails.
+    pub async fn consume_mcp_code(&self, code_hash: &str) -> Result<Option<McpOAuthCode>> {
+        let row = sqlx::query(
+            "DELETE FROM mcp_oauth_code
+              WHERE code_hash = $1 AND expires_at > now()
+              RETURNING code_hash, account_id, client_id, client_name, redirect_uri,
+                        code_challenge, scope, resource",
+        )
+        .bind(code_hash)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|r| McpOAuthCode {
+            code_hash: r.get("code_hash"),
+            account_id: r.get("account_id"),
+            client_id: r.get("client_id"),
+            client_name: r.get("client_name"),
+            redirect_uri: r.get("redirect_uri"),
+            code_challenge: r.get("code_challenge"),
+            scope: r.get("scope"),
+            resource: r.get("resource"),
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_mcp_token(
+        &self,
+        account_id: i64,
+        client_id: &str,
+        client_name: &str,
+        scope: &str,
+        resource: Option<&str>,
+        access_token_hash: &str,
+        refresh_token_hash: &str,
+        access_ttl_secs: i64,
+        refresh_ttl_days: i64,
+    ) -> Result<i64> {
+        let now = Utc::now();
+        let row = sqlx::query(
+            "INSERT INTO mcp_oauth_token
+                 (account_id, client_id, client_name, scope, resource,
+                  access_token_hash, refresh_token_hash,
+                  access_expires_at, refresh_expires_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+             RETURNING id",
+        )
+        .bind(account_id)
+        .bind(client_id)
+        .bind(client_name)
+        .bind(scope)
+        .bind(resource)
+        .bind(access_token_hash)
+        .bind(refresh_token_hash)
+        .bind(now + Duration::seconds(access_ttl_secs))
+        .bind(now + Duration::days(refresh_ttl_days))
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(row.get("id"))
+    }
+
+    pub async fn lookup_mcp_access_token(
+        &self,
+        access_token_hash: &str,
+    ) -> Result<Option<McpTokenPrincipal>> {
+        let row = sqlx::query(
+            "UPDATE mcp_oauth_token
+                SET last_used_at = now()
+              WHERE access_token_hash = $1
+                AND revoked_at IS NULL
+                AND access_expires_at > now()
+              RETURNING id, account_id, client_id, scope",
+        )
+        .bind(access_token_hash)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|r| McpTokenPrincipal {
+            token_id: r.get("id"),
+            account_id: r.get("account_id"),
+            client_id: r.get("client_id"),
+            scope: r.get("scope"),
+        }))
+    }
+
+    /// Rotates both access and refresh hashes in place; old refresh token stops working immediately.
+    pub async fn rotate_mcp_refresh_token(
+        &self,
+        old_refresh_hash: &str,
+        client_id: &str,
+        new_access_hash: &str,
+        new_refresh_hash: &str,
+        access_ttl_secs: i64,
+        refresh_ttl_days: i64,
+    ) -> Result<Option<McpTokenPrincipal>> {
+        let now = Utc::now();
+        let row = sqlx::query(
+            "UPDATE mcp_oauth_token
+                SET access_token_hash = $3,
+                    refresh_token_hash = $4,
+                    access_expires_at = $5,
+                    refresh_expires_at = $6,
+                    last_used_at = now()
+              WHERE refresh_token_hash = $1
+                AND client_id = $2
+                AND revoked_at IS NULL
+                AND refresh_expires_at > now()
+              RETURNING id, account_id, client_id, scope",
+        )
+        .bind(old_refresh_hash)
+        .bind(client_id)
+        .bind(new_access_hash)
+        .bind(new_refresh_hash)
+        .bind(now + Duration::seconds(access_ttl_secs))
+        .bind(now + Duration::days(refresh_ttl_days))
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|r| McpTokenPrincipal {
+            token_id: r.get("id"),
+            account_id: r.get("account_id"),
+            client_id: r.get("client_id"),
+            scope: r.get("scope"),
+        }))
+    }
+
+    pub async fn revoke_mcp_token_by_hash(&self, token_hash: &str) -> Result<u64> {
+        let done = sqlx::query(
+            "UPDATE mcp_oauth_token
+                SET revoked_at = now()
+              WHERE (access_token_hash = $1 OR refresh_token_hash = $1)
+                AND revoked_at IS NULL",
+        )
+        .bind(token_hash)
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected())
+    }
+
+    pub async fn list_mcp_connections(&self, account_id: i64) -> Result<Vec<McpConnection>> {
+        let rows = sqlx::query(
+            "SELECT id, client_name, created_at, last_used_at
+               FROM mcp_oauth_token
+              WHERE account_id = $1
+                AND revoked_at IS NULL
+                AND refresh_expires_at > now()
+              ORDER BY created_at DESC",
+        )
+        .bind(account_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| McpConnection {
+                id: r.get("id"),
+                client_name: r.get("client_name"),
+                created_at: r.get("created_at"),
+                last_used_at: r.get("last_used_at"),
+            })
+            .collect())
+    }
+
+    pub async fn revoke_mcp_connection(&self, account_id: i64, token_id: i64) -> Result<()> {
+        sqlx::query(
+            "UPDATE mcp_oauth_token
+                SET revoked_at = now()
+              WHERE id = $1 AND account_id = $2 AND revoked_at IS NULL",
+        )
+        .bind(token_id)
+        .bind(account_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct McpOAuthClient {
+    pub client_id: String,
+    pub client_secret_hash: Option<String>,
+    pub client_name: String,
+    pub redirect_uris: Vec<String>,
+    pub auth_method: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct McpConsentFlow {
+    pub csrf: String,
+    pub account_id: i64,
+    pub client_id: String,
+    pub client_name: String,
+    pub redirect_uri: String,
+    pub state: Option<String>,
+    pub code_challenge: String,
+    pub scope: String,
+    pub resource: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct McpOAuthCode {
+    pub code_hash: String,
+    pub account_id: i64,
+    pub client_id: String,
+    pub client_name: String,
+    pub redirect_uri: String,
+    pub code_challenge: String,
+    pub scope: String,
+    pub resource: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct McpTokenPrincipal {
+    pub token_id: i64,
+    pub account_id: i64,
+    pub client_id: String,
+    pub scope: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct McpConnection {
+    pub id: i64,
+    pub client_name: String,
+    pub created_at: DateTime<Utc>,
+    pub last_used_at: Option<DateTime<Utc>>,
 }
